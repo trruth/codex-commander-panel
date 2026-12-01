@@ -120,7 +120,7 @@ interface PanelState {
   logTail?: string;
 }
 
-const app = new App({ name: 'Codex Commander', version: '1.1.0' }, {});
+const app = new App({ name: 'Codex Commander', version: '1.0.0' }, {});
 
 let state: PanelState = {
   meta: {
