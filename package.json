@@ -1,0 +1,28 @@
+{
+  "name": "codex-panel",
+  "version": "1.0.0",
+  "description": "Antigravity side panel for orchestrating local Codex CLI workers through MCP.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "keywords": [
+    "codex",
+    "antigravity",
+    "mcp",
+    "multi-worker"
+  ],
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build-ui.mjs",
+    "check": "node --check server/index.mjs && node --check server/codex-runner.mjs && node --check server/worker-daemon.mjs && node --check scripts/build-ui.mjs && node --check skills/codex-commander/scripts/dispatch.mjs",
+    "test": "node scripts/test.mjs"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

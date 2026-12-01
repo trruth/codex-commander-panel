@@ -1,0 +1,2060 @@
+import { execFile, execFileSync, spawn, spawnSync } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import {
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  copyFileSync,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, dirname, extname, join, relative, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+
+export const PLUGIN_ROOT = resolve(__dirname, '..');
+
+function resolveDefaultDataDir() {
+  const envDir = process.env.CODEX_PANEL_DATA_DIR;
+  if (envDir && !envDir.includes('${')) {
+    return resolve(envDir);
+  }
+  const antigravityPluginData = join(homedir(), '.gemini', 'antigravity', 'plugin_data');
+  if (existsSync(antigravityPluginData)) {
+    return join(antigravityPluginData, 'codex-panel');
+  }
+  return join(PLUGIN_ROOT, 'data');
+}
+
+export const DATA_DIR = resolveDefaultDataDir();
+export const WORKERS_DIR = join(DATA_DIR, 'workers');
+export const JOBS_DIR = join(DATA_DIR, 'jobs');
+export const THUMBS_DIR = join(DATA_DIR, 'thumbs');
+export const PREFS_FILE = join(DATA_DIR, 'prefs.json');
+export const USAGE_STATS_FILE = join(DATA_DIR, 'usage-stats.json');
+export const DEFAULT_RETENTION_MAX_FINISHED = 20;
+export const DEFAULT_RETENTION_MAX_AGE_DAYS = 7;
+export const DEFAULT_REPORT_SCHEMA = join(
+  PLUGIN_ROOT,
+  'skills',
+  'codex-commander',
+  'scripts',
+  'report-schema.json'
+);
+
+const DEFAULT_SCRATCH_DIR = join(homedir(), '.gemini', 'antigravity', 'scratch');
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg']);
+const ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+const SIDEBAR_ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write']);
+const MAX_STDERR_BUF_CHARS = 16 * 1024;
+export const DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_LOG_BACKUPS = 2;
+
+function tightenMode(targetPath, mode) {
+  try {
+    const st = lstatSync(targetPath);
+    if (st.isSymbolicLink()) return;
+    if ((st.mode & 0o777) !== mode) {
+      chmodSync(targetPath, mode);
+    }
+  } catch {
+    // ignore permission errors
+  }
+}
+
+function ensureDirs() {
+  for (const dir of [DATA_DIR, WORKERS_DIR, JOBS_DIR, THUMBS_DIR]) {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    tightenMode(dir, 0o700);
+  }
+  const legacyPrefs = join(PLUGIN_ROOT, 'data', 'prefs.json');
+  if (!existsSync(PREFS_FILE) && existsSync(legacyPrefs) && resolve(legacyPrefs) !== resolve(PREFS_FILE)) {
+    try {
+      writeFileSync(PREFS_FILE, readFileSync(legacyPrefs, 'utf8'), { encoding: 'utf8', mode: 0o600 });
+    } catch {
+      // ignore migration failure
+    }
+  }
+  if (existsSync(PREFS_FILE)) {
+    tightenMode(PREFS_FILE, 0o600);
+  }
+  if (existsSync(USAGE_STATS_FILE)) {
+    tightenMode(USAGE_STATS_FILE, 0o600);
+  }
+}
+
+export function resolveCodexBin() {
+  const candidates = [
+    process.env.CODEX_BIN,
+    join(homedir(), '.local', 'bin', 'codex'),
+    '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  return 'codex';
+}
+
+export function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function loadPrefs() {
+  ensureDirs();
+  if (!existsSync(PREFS_FILE)) return {};
+  try {
+    return JSON.parse(readFileSync(PREFS_FILE, 'utf8')) || {};
+  } catch {
+    return {};
+  }
+}
+
+export function savePrefs(patch) {
+  ensureDirs();
+  const next = { ...loadPrefs(), ...patch, updatedAt: new Date().toISOString() };
+  const tmp = `${PREFS_FILE}.${process.pid}.tmp`;
+  writeFileSync(tmp, JSON.stringify(next, null, 2), { encoding: 'utf8', mode: 0o600 });
+  renameSync(tmp, PREFS_FILE);
+  return next;
+}
+
+function emptyUsageBucket() {
+  return {
+    input_tokens: 0,
+    cached_input_tokens: 0,
+    output_tokens: 0,
+    reasoning_output_tokens: 0,
+    turns: 0,
+  };
+}
+
+function addUsageIntoBucket(bucket, usage, turns = 1) {
+  if (!usage) return;
+  bucket.input_tokens += Number(usage.input_tokens || 0);
+  bucket.cached_input_tokens += Number(usage.cached_input_tokens || 0);
+  bucket.output_tokens += Number(usage.output_tokens || 0);
+  bucket.reasoning_output_tokens += Number(usage.reasoning_output_tokens || 0);
+  bucket.turns += turns;
+}
+
+function localDateKey(date = new Date()) {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+function saveUsageStatsRaw(stats) {
+  ensureDirs();
+  const tmp = `${USAGE_STATS_FILE}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, JSON.stringify(stats, null, 2), { encoding: 'utf8', mode: 0o600 });
+  renameSync(tmp, USAGE_STATS_FILE);
+  return stats;
+}
+
+export function loadUsageStats() {
+  ensureDirs();
+  if (existsSync(USAGE_STATS_FILE)) {
+    try {
+      const parsed = JSON.parse(readFileSync(USAGE_STATS_FILE, 'utf8'));
+      if (parsed && typeof parsed === 'object') {
+        return {
+          total: { ...emptyUsageBucket(), ...(parsed.total || {}) },
+          byDay: parsed.byDay && typeof parsed.byDay === 'object' ? parsed.byDay : {},
+          byModel: parsed.byModel && typeof parsed.byModel === 'object' ? parsed.byModel : {},
+          updatedAt: parsed.updatedAt || null,
+        };
+      }
+    } catch {
+      // fall through to rebuild
+    }
+  }
+  // 首次初始化账本时，一次性回填现有 Worker 的历史用量，避免历史记录归零
+  const seeded = {
+    total: emptyUsageBucket(),
+    byDay: {},
+    byModel: {},
+    updatedAt: new Date().toISOString(),
+  };
+  try {
+    const files = readdirSync(WORKERS_DIR).filter((f) => f.endsWith('.json'));
+    for (const file of files) {
+      const w = readWorkerRaw(file.slice(0, -5));
+      const u = w?.totalUsage || w?.usage;
+      if (!u || (!u.input_tokens && !u.output_tokens)) continue;
+      const dayKey = localDateKey(w.updatedAt ? new Date(w.updatedAt) : new Date());
+      const modelKey = w.model || 'unknown';
+      const turns = Math.max(
+        1,
+        (w.messages || []).filter((m) => m.role === 'assistant').length
+      );
+      addUsageIntoBucket(seeded.total, u, turns);
+      if (!seeded.byDay[dayKey]) seeded.byDay[dayKey] = emptyUsageBucket();
+      addUsageIntoBucket(seeded.byDay[dayKey], u, turns);
+      if (!seeded.byModel[modelKey]) seeded.byModel[modelKey] = emptyUsageBucket();
+      addUsageIntoBucket(seeded.byModel[modelKey], u, turns);
+    }
+    saveUsageStatsRaw(seeded);
+  } catch {
+    // ignore seed errors
+  }
+  return seeded;
+}
+
+export function recordUsageStats(model, usage, now = new Date()) {
+  if (!usage || (!usage.input_tokens && !usage.output_tokens && !usage.reasoning_output_tokens)) {
+    return null;
+  }
+  const stats = loadUsageStats();
+  const dayKey = localDateKey(now);
+  const modelKey = String(model || 'unknown').trim() || 'unknown';
+
+  addUsageIntoBucket(stats.total, usage, 1);
+  if (!stats.byDay[dayKey]) stats.byDay[dayKey] = emptyUsageBucket();
+  addUsageIntoBucket(stats.byDay[dayKey], usage, 1);
+  if (!stats.byModel[modelKey]) stats.byModel[modelKey] = emptyUsageBucket();
+  addUsageIntoBucket(stats.byModel[modelKey], usage, 1);
+
+  // 仅保留最近 90 天按日明细，避免账本无限膨胀
+  const dayKeys = Object.keys(stats.byDay).sort();
+  if (dayKeys.length > 90) {
+    for (const oldKey of dayKeys.slice(0, dayKeys.length - 90)) {
+      delete stats.byDay[oldKey];
+    }
+  }
+  stats.updatedAt = now.toISOString();
+  return saveUsageStatsRaw(stats);
+}
+
+export function getUsageSummary(now = new Date()) {
+  const stats = loadUsageStats();
+  const todayKey = localDateKey(now);
+  const today = { ...emptyUsageBucket(), ...(stats.byDay[todayKey] || {}) };
+
+  const last7Days = emptyUsageBucket();
+  for (let i = 0; i < 7; i += 1) {
+    const d = new Date(now.getTime() - i * 86400_000);
+    const k = localDateKey(d);
+    if (stats.byDay[k]) {
+      addUsageIntoBucket(last7Days, stats.byDay[k], Number(stats.byDay[k].turns || 0));
+    }
+  }
+
+  const byModel = Object.entries(stats.byModel || {})
+    .map(([model, bucket]) => ({
+      model,
+      ...emptyUsageBucket(),
+      ...(bucket || {}),
+    }))
+    .sort(
+      (a, b) =>
+        b.input_tokens + b.output_tokens - (a.input_tokens + a.output_tokens)
+    );
+
+  return {
+    todayKey,
+    today,
+    last7Days,
+    total: { ...emptyUsageBucket(), ...(stats.total || {}) },
+    byModel,
+    updatedAt: stats.updatedAt || null,
+  };
+}
+
+export function resetUsageStats() {
+  const empty = {
+    total: emptyUsageBucket(),
+    byDay: {},
+    byModel: {},
+    updatedAt: new Date().toISOString(),
+  };
+  saveUsageStatsRaw(empty);
+  return getUsageSummary();
+}
+
+function sanitizeWorkerId(id) {
+  const raw = String(id || '').trim();
+  if (!raw || !/^[a-zA-Z0-9_-]+$/.test(raw)) {
+    throw new Error(`非法的 Worker ID: ${id}`);
+  }
+  return raw;
+}
+
+function workerJsonPath(id) {
+  return join(WORKERS_DIR, `${sanitizeWorkerId(id)}.json`);
+}
+
+export function workerLogPath(id) {
+  return join(WORKERS_DIR, `${sanitizeWorkerId(id)}.log`);
+}
+
+/**
+ * 将超出上限的日志文件轮转归档（.log -> .log.1 -> .log.2 ...），丢弃超过 maxBackups 的旧历史。
+ */
+export function rotateLogFile(logFile, maxBackups = DEFAULT_MAX_LOG_BACKUPS) {
+  const backups = Math.max(0, Math.floor(Number(maxBackups) || 0));
+  if (!existsSync(logFile)) return;
+  if (backups === 0) {
+    try {
+      unlinkSync(logFile);
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  const oldest = `${logFile}.${backups}`;
+  if (existsSync(oldest)) {
+    try {
+      unlinkSync(oldest);
+    } catch {
+      // ignore
+    }
+  }
+  for (let i = backups - 1; i >= 1; i -= 1) {
+    const src = `${logFile}.${i}`;
+    const dst = `${logFile}.${i + 1}`;
+    if (existsSync(src)) {
+      try {
+        renameSync(src, dst);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  try {
+    renameSync(logFile, `${logFile}.1`);
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * 创建带自动轮转的日志写入器，避免单个 .log 文件长期运行后无限增长。
+ */
+export function createLogWriter(
+  logFile,
+  { maxBytes = DEFAULT_MAX_LOG_BYTES, maxBackups = DEFAULT_MAX_LOG_BACKUPS } = {}
+) {
+  const limit = Math.max(1024, Math.floor(Number(maxBytes) || DEFAULT_MAX_LOG_BYTES));
+  let currentBytes = 0;
+  try {
+    if (existsSync(logFile)) {
+      currentBytes = statSync(logFile).size;
+    }
+  } catch {
+    currentBytes = 0;
+  }
+  if (currentBytes >= limit) {
+    rotateLogFile(logFile, maxBackups);
+    currentBytes = 0;
+  }
+
+  return {
+    write(chunk) {
+      const text = String(chunk ?? '');
+      if (!text) return;
+      const byteLen = Buffer.byteLength(text, 'utf8');
+      if (currentBytes > 0 && currentBytes + byteLen > limit) {
+        rotateLogFile(logFile, maxBackups);
+        currentBytes = 0;
+      }
+      appendFileSync(logFile, text, { encoding: 'utf8', mode: 0o600 });
+      currentBytes += byteLen;
+    },
+  };
+}
+
+function isImageFile(filePath) {
+  return IMAGE_EXTS.has(extname(String(filePath || '')).toLowerCase());
+}
+
+export function listGitWorktrees(dir) {
+  if (!dir || !existsSync(dir) || !isGitRepo(dir)) return [];
+  try {
+    const raw = execFileSync(
+      'git',
+      ['-C', dir, '--no-optional-locks', 'worktree', 'list', '--porcelain'],
+      {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 3000,
+      }
+    );
+    const entries = [];
+    let current = {};
+    for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) {
+        if (current.path) entries.push(current);
+        current = {};
+        continue;
+      }
+      if (line.startsWith('worktree ')) {
+        current.path = line.slice(9).trim();
+      } else if (line.startsWith('HEAD ')) {
+        current.head = line.slice(5).trim();
+      } else if (line.startsWith('branch ')) {
+        current.branch = line.slice(7).trim().replace(/^refs\/heads\//, '');
+      } else if (line === 'detached') {
+        current.detached = true;
+      }
+    }
+    if (current.path) entries.push(current);
+    return entries;
+  } catch {
+    return [];
+  }
+}
+
+function findRolloutCwdForThread(threadId) {
+  if (!threadId) return null;
+  const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
+  const sessionsRoot = join(codexHome, 'sessions');
+  if (!existsSync(sessionsRoot)) return null;
+
+  const stack = [sessionsRoot];
+  let checked = 0;
+  while (stack.length > 0 && checked < 200) {
+    const dir = stack.pop();
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    // 优先检查最新目录（降序）
+    entries.sort((a, b) => b.name.localeCompare(a.name));
+    for (const entry of entries) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile() && entry.name.endsWith('.jsonl') && entry.name.includes(threadId)) {
+        checked += 1;
+        try {
+          const head = readFileSync(full, 'utf8').split(/\r?\n/, 3);
+          for (const line of head) {
+            if (!line.trim()) continue;
+            const parsed = JSON.parse(line);
+            if (parsed?.type === 'session_meta' && parsed?.payload?.cwd) {
+              return parsed.payload.cwd;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function listClaimedWorktreePaths(excludeWorkerId = null) {
+  ensureDirs();
+  const claimed = new Set();
+  for (const file of readdirSync(WORKERS_DIR)) {
+    if (!file.endsWith('.json')) continue;
+    const id = file.slice(0, -5);
+    if (excludeWorkerId && id === excludeWorkerId) continue;
+    const w = readWorkerRaw(id);
+    if (w?.worktreePath) {
+      claimed.add(resolve(w.worktreePath));
+    }
+  }
+  return claimed;
+}
+
+/**
+ * 尝试通过 threadId 对应的 Codex rollout 日志或 worktree 快照定位新生成的 worktree 路径。
+ * 若 threadId 对应的 rollout 目录已确认，可纠正此前基于快照差集猜测的错绑路径。
+ */
+export function detectWorkerWorktree(worker, beforePaths = []) {
+  const allWorktrees = listGitWorktrees(worker.cwd);
+  if (worker.threadId) {
+    const rolloutCwd = findRolloutCwdForThread(worker.threadId);
+    if (rolloutCwd && existsSync(rolloutCwd)) {
+      const matched = allWorktrees.find((wt) => resolve(wt.path) === resolve(rolloutCwd));
+      if (matched && resolve(matched.path) !== resolve(worker.cwd)) {
+        return { path: matched.path, branch: matched.branch || null, verified: true };
+      }
+    }
+  }
+  if (worker.worktreePath && existsSync(worker.worktreePath)) {
+    return {
+      path: worker.worktreePath,
+      branch: worker.worktreeBranch || null,
+      verified: Boolean(worker.worktreeVerified),
+    };
+  }
+  const claimedByOthers = listClaimedWorktreePaths(worker.id);
+  const beforeSet = new Set(beforePaths.map((p) => resolve(p)));
+  const added = allWorktrees.filter((wt) => {
+    const p = resolve(wt.path);
+    return !beforeSet.has(p) && !claimedByOthers.has(p);
+  });
+  if (added.length === 1) {
+    return { path: added[0].path, branch: added[0].branch || null, verified: false };
+  }
+  return null;
+}
+
+/**
+ * 自动收集当前 Worker 产生的图片和文件产物。
+ */
+export function collectWorkerArtifacts(worker) {
+  const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
+  const seen = new Set();
+  const artifacts = [];
+
+  const pushArtifact = (absPath, kind, sourceTag) => {
+    if (!absPath) return;
+    const normalized = resolve(absPath);
+    if (seen.has(normalized) || !existsSync(normalized)) return;
+    try {
+      const st = statSync(normalized);
+      if (!st.isFile()) return;
+      seen.add(normalized);
+      artifacts.push({
+        path: normalized,
+        name: basename(normalized),
+        kind: kind || (isImageFile(normalized) ? 'image' : 'file'),
+        size: st.size,
+        mtimeMs: st.mtimeMs,
+        source: sourceTag,
+      });
+    } catch {
+      // ignore
+    }
+  };
+
+  if (worker.threadId) {
+    const genDir = join(codexHome, 'generated_images', worker.threadId);
+    if (existsSync(genDir)) {
+      try {
+        for (const entry of readdirSync(genDir)) {
+          const full = join(genDir, entry);
+          if (isImageFile(full)) {
+            pushArtifact(full, 'image', 'imagegen');
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  const pathRegex = /(?:\/[\w.\-@]+)+\.(?:png|jpg|jpeg|webp|gif|svg)/gi;
+  for (const msg of worker.messages || []) {
+    const matches = String(msg.text || '').match(pathRegex) || [];
+    for (const m of matches) {
+      pushArtifact(m, 'image', 'message');
+    }
+  }
+
+  const baseRoot = worker.worktreePath && existsSync(worker.worktreePath) ? worker.worktreePath : worker.cwd;
+  for (const f of worker.changedFiles || []) {
+    const full = f.startsWith('/') ? f : baseRoot ? join(baseRoot, f) : f;
+    pushArtifact(full, isImageFile(full) ? 'image' : 'file', 'changed');
+  }
+
+  if (baseRoot && existsSync(baseRoot)) {
+    const createdMs = worker.createdAt ? Date.parse(worker.createdAt) - 2000 : 0;
+    const scanDirs = [baseRoot, join(baseRoot, 'assets'), join(baseRoot, 'output'), join(baseRoot, 'images')];
+    for (const dir of scanDirs) {
+      if (!existsSync(dir)) continue;
+      try {
+        for (const entry of readdirSync(dir)) {
+          if (entry.startsWith('.')) continue;
+          const full = join(dir, entry);
+          if (!isImageFile(full)) continue;
+          const st = statSync(full);
+          if (st.isFile() && st.mtimeMs >= createdMs) {
+            pushArtifact(full, 'image', 'workspace');
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  artifacts.sort((a, b) => (b.mtimeMs || 0) - (a.mtimeMs || 0));
+  return artifacts;
+}
+
+function isPathInside(childPath, parentPath) {
+  const rel = relative(parentPath, childPath);
+  return rel === '' || (!rel.startsWith('..') && !rel.startsWith('/'));
+}
+
+function getAuthorizedArtifactRoots(worker) {
+  const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
+  const candidates = [worker?.cwd, worker?.worktreePath];
+  if (worker?.threadId) {
+    candidates.push(join(codexHome, 'generated_images', worker.threadId));
+  }
+  const roots = [];
+  for (const dir of candidates) {
+    if (!dir || !existsSync(dir)) continue;
+    try {
+      const real = realpathSync(dir);
+      if (statSync(real).isDirectory()) {
+        roots.push(real);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return roots;
+}
+
+export function authorizeWorkerArtifact(filePath, workerId = null) {
+  const raw = String(filePath || '').trim();
+  if (!raw) throw new Error('缺少产物路径');
+  if (!existsSync(raw)) throw new Error(`文件不存在: ${raw}`);
+  const canonical = realpathSync(raw);
+  const st = statSync(canonical);
+  if (!st.isFile()) {
+    throw new Error('产物路径不是普通文件');
+  }
+
+  const workersToCheck = workerId ? [getWorker(workerId)].filter(Boolean) : listWorkers();
+  if (workerId && workersToCheck.length === 0) {
+    throw new Error(`Worker 不存在: ${workerId}`);
+  }
+  for (const w of workersToCheck) {
+    const allowedRoots = getAuthorizedArtifactRoots(w);
+    if (!allowedRoots.some((root) => isPathInside(canonical, root))) {
+      continue;
+    }
+    const artifacts = w.artifacts || collectWorkerArtifacts(w);
+    for (const item of artifacts) {
+      try {
+        if (realpathSync(item.path) === canonical) {
+          return { path: canonical, worker: w, artifact: item };
+        }
+      } catch {
+        // ignore
+      }
+    }
+  }
+  throw new Error('无权访问超出 Worker 允许根目录或未关联的本地文件');
+}
+
+export function getImagePreviewDataUri(filePath, workerId = null) {
+  const { path: abs } = authorizeWorkerArtifact(filePath, workerId);
+  const ext = extname(abs).toLowerCase();
+  if (!isImageFile(abs)) {
+    throw new Error(`不支持预览的文件类型: ${ext || '(无扩展名)'}`);
+  }
+
+  const st = statSync(abs);
+  if (ext === '.svg') {
+    if (st.size > 1024 * 1024) {
+      throw new Error('SVG 文件过大（超过 1 MiB）');
+    }
+    const raw = readFileSync(abs, 'utf8');
+    return {
+      mimeType: 'image/svg+xml',
+      dataUri: `data:image/svg+xml;base64,${Buffer.from(raw, 'utf8').toString('base64')}`,
+    };
+  }
+
+  const mimeMap = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+  };
+  const fallbackMime = mimeMap[ext] || 'image/png';
+
+  if (st.size <= 320 * 1024) {
+    return {
+      mimeType: fallbackMime,
+      dataUri: `data:${fallbackMime};base64,${readFileSync(abs).toString('base64')}`,
+    };
+  }
+
+  ensureDirs();
+  const absHash = createHash('sha256').update(abs).digest('hex').slice(0, 16);
+  const cacheKey = `${absHash}-${Math.floor(st.mtimeMs)}.jpg`;
+  const thumbPath = join(THUMBS_DIR, cacheKey);
+  if (!existsSync(thumbPath)) {
+    try {
+      execFileSync(
+        '/usr/bin/sips',
+        ['-Z', '960', '-s', 'format', 'jpeg', '-s', 'formatOptions', '84', abs, '--out', thumbPath],
+        { stdio: ['ignore', 'ignore', 'ignore'], timeout: 8000 }
+      );
+    } catch {
+      if (st.size <= 600 * 1024) {
+        return {
+          mimeType: fallbackMime,
+          dataUri: `data:${fallbackMime};base64,${readFileSync(abs).toString('base64')}`,
+        };
+      }
+      throw new Error('缩略图生成失败且原图超过预览大小上限');
+    }
+  }
+  return {
+    mimeType: 'image/jpeg',
+    dataUri: `data:image/jpeg;base64,${readFileSync(thumbPath).toString('base64')}`,
+  };
+}
+
+function sha256File(filePath) {
+  return createHash('sha256').update(readFileSync(filePath)).digest('hex');
+}
+
+/**
+ * 将 Codex 生成的产物图片一键复制到授权 Worker 对应的工作区目录（优先 public/images，否则 assets/）。
+ */
+export function copyArtifactToWorkspace(artifactPath, workspaceDir, workerId = null) {
+  const { path: src, worker: authWorker } = authorizeWorkerArtifact(artifactPath, workerId);
+  const chosenDir =
+    authWorker?.worktreePath && existsSync(authWorker.worktreePath)
+      ? authWorker.worktreePath
+      : authWorker?.cwd || workspaceDir || DEFAULT_SCRATCH_DIR;
+  const baseDir = resolve(String(chosenDir));
+  if (!existsSync(baseDir)) {
+    mkdirSync(baseDir, { recursive: true });
+  }
+  const canonicalBase = realpathSync(baseDir);
+  if (!statSync(canonicalBase).isDirectory()) {
+    throw new Error(`目标路径不是目录: ${canonicalBase}`);
+  }
+  const publicDir = join(canonicalBase, 'public');
+  let usePublicImages = false;
+  if (existsSync(publicDir)) {
+    const pubStat = lstatSync(publicDir);
+    if (pubStat.isSymbolicLink()) {
+      const realPub = realpathSync(publicDir);
+      if (!isPathInside(realPub, canonicalBase)) {
+        throw new Error('目标目录越界（public 为外部符号链接）');
+      }
+    }
+    if (statSync(publicDir).isDirectory()) {
+      usePublicImages = true;
+    }
+  }
+  const relSubDir = usePublicImages ? join('public', 'images') : 'assets';
+  const destDir = join(canonicalBase, relSubDir);
+  if (existsSync(destDir)) {
+    const realExisting = realpathSync(destDir);
+    if (!isPathInside(realExisting, canonicalBase)) {
+      throw new Error('目标目录越界（存在符号链接逃逸）');
+    }
+  }
+  mkdirSync(destDir, { recursive: true });
+  const canonicalDestDir = realpathSync(destDir);
+  if (!isPathInside(canonicalDestDir, canonicalBase)) {
+    throw new Error('目标目录越界（存在符号链接逃逸）');
+  }
+
+  const ext = extname(src);
+  const stem = basename(src, ext).replace(/[^\w.-]+/g, '_') || 'artifact';
+  let destName = `${stem}${ext}`;
+  let destPath = join(canonicalDestDir, destName);
+
+  if (resolve(src) !== resolve(destPath)) {
+    const srcHash = sha256File(src);
+    let copied = false;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      let existingLstat = null;
+      try {
+        existingLstat = lstatSync(destPath);
+      } catch {
+        existingLstat = null;
+      }
+      if (existingLstat) {
+        if (!existingLstat.isSymbolicLink() && existingLstat.isFile()) {
+          const dstHash = sha256File(destPath);
+          if (dstHash === srcHash) {
+            copied = true;
+            break;
+          }
+        }
+        destName = `${stem}-${Date.now().toString(36)}-${attempt}${ext}`;
+        destPath = join(canonicalDestDir, destName);
+        continue;
+      }
+      copyFileSync(src, destPath, 1); // COPYFILE_EXCL = 1
+      copied = true;
+      break;
+    }
+    if (!copied) {
+      throw new Error('保存产物文件名冲突，请重试');
+    }
+  }
+  const relPath = join(relSubDir, destName);
+
+  const targetWorkerId = workerId || authWorker?.id || null;
+  if (targetWorkerId) {
+    const worker = readWorkerRaw(targetWorkerId);
+    if (worker) {
+      const merged = new Set([...(worker.changedFiles || []), relPath]);
+      worker.changedFiles = [...merged];
+      worker.updatedAt = new Date().toISOString();
+      appendEvent(worker, { type: 'files', text: `已保存产物到 ${relPath}` });
+      saveWorker(worker);
+    }
+  }
+
+  return {
+    srcPath: src,
+    destPath,
+    relPath,
+  };
+}
+
+export function saveWorker(worker) {
+  ensureDirs();
+  const target = workerJsonPath(worker.id);
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, JSON.stringify(worker, null, 2), { encoding: 'utf8', mode: 0o600 });
+  renameSync(tmp, target);
+  return worker;
+}
+
+function readWorkerRaw(id) {
+  ensureDirs();
+  try {
+    const file = workerJsonPath(id);
+    if (!existsSync(file)) return null;
+    return JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export function getWorker(id) {
+  const worker = readWorkerRaw(id);
+  if (!worker) return null;
+  const hasRecordedPid = Boolean(worker.pid || worker.daemonPid);
+  const alive = isPidAlive(worker.pid) || isPidAlive(worker.daemonPid);
+  const startedMs = Date.parse(worker.turnStartedAt || worker.updatedAt || worker.createdAt || '') || 0;
+  const pastStartupGrace = Date.now() - startedMs > 15000;
+  if (worker.status === 'running' && !alive && (hasRecordedPid || pastStartupGrace)) {
+    worker.status = worker.error ? 'error' : 'stopped';
+    worker.pid = null;
+    worker.daemonPid = null;
+    worker.updatedAt = new Date().toISOString();
+    saveWorker(worker);
+  }
+  worker.artifacts = collectWorkerArtifacts(worker);
+  return worker;
+}
+
+let lastAutoPruneAt = 0;
+const AUTO_PRUNE_INTERVAL_MS = 5 * 60 * 1000;
+
+/**
+ * 自动清理超出保留数量或超过保留天数的非运行中会话（运行中会话绝不清理）。
+ */
+export function pruneFinishedWorkers({
+  maxKeep = DEFAULT_RETENTION_MAX_FINISHED,
+  maxAgeDays = DEFAULT_RETENTION_MAX_AGE_DAYS,
+  nowMs = Date.now(),
+} = {}) {
+  ensureDirs();
+  const files = readdirSync(WORKERS_DIR).filter((f) => f.endsWith('.json'));
+  const finished = [];
+  for (const file of files) {
+    const id = file.slice(0, -5);
+    const w = getWorker(id);
+    if (!w || w.status === 'running') continue;
+    const ts = Date.parse(w.updatedAt || w.createdAt || '') || 0;
+    finished.push({ id: w.id, ts });
+  }
+  finished.sort((a, b) => b.ts - a.ts);
+  const maxAgeMs = Math.max(1, Number(maxAgeDays) || DEFAULT_RETENTION_MAX_AGE_DAYS) * 86400_000;
+  const keepLimit = Math.max(1, Math.floor(Number(maxKeep) || DEFAULT_RETENTION_MAX_FINISHED));
+  const removedIds = [];
+  for (let i = 0; i < finished.length; i += 1) {
+    const item = finished[i];
+    const tooOld = item.ts > 0 && nowMs - item.ts > maxAgeMs;
+    const overLimit = i >= keepLimit;
+    if (tooOld || overLimit) {
+      deleteWorker(item.id);
+      removedIds.push(item.id);
+    }
+  }
+  return { removed: removedIds.length, removedIds };
+}
+
+export function listWorkers() {
+  ensureDirs();
+  const now = Date.now();
+  if (now - lastAutoPruneAt >= AUTO_PRUNE_INTERVAL_MS) {
+    lastAutoPruneAt = now;
+    try {
+      pruneFinishedWorkers({ nowMs: now });
+    } catch {
+      // ignore prune error
+    }
+  }
+  const files = readdirSync(WORKERS_DIR).filter((f) => f.endsWith('.json'));
+  const workers = [];
+  for (const file of files) {
+    const id = file.slice(0, -5);
+    const worker = getWorker(id);
+    if (worker) workers.push(worker);
+  }
+  workers.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  return workers;
+}
+
+export function renameWorker(id, title) {
+  const worker = getWorker(id);
+  if (!worker) return { error: `Worker not found: ${id}` };
+  worker.title = String(title || '').trim() || worker.title;
+  worker.updatedAt = new Date().toISOString();
+  saveWorker(worker);
+  return getWorker(id);
+}
+
+function terminateWorkerProcesses(worker) {
+  if (!worker) return;
+  if (isPidAlive(worker.daemonPid)) {
+    try {
+      process.kill(-worker.daemonPid, 'SIGTERM');
+    } catch {
+      try {
+        process.kill(worker.daemonPid, 'SIGTERM');
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (isPidAlive(worker.pid)) {
+    try {
+      process.kill(worker.pid, 'SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export function deleteWorker(id) {
+  const safeId = sanitizeWorkerId(id);
+  const worker = getWorker(safeId);
+  terminateWorkerProcesses(worker);
+  const targets = [workerJsonPath(safeId), workerLogPath(safeId)];
+  try {
+    const rotatedPrefix = `${safeId}.log.`;
+    for (const entry of readdirSync(WORKERS_DIR)) {
+      if (entry.startsWith(rotatedPrefix)) {
+        targets.push(join(WORKERS_DIR, entry));
+      }
+    }
+  } catch {
+    // ignore
+  }
+  for (const p of targets) {
+    if (existsSync(p)) {
+      try {
+        unlinkSync(p);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return { deleted: true, id: safeId };
+}
+
+export function clearFinishedWorkers() {
+  const workers = listWorkers();
+  let removed = 0;
+  for (const w of workers) {
+    if (w.status !== 'running') {
+      deleteWorker(w.id);
+      removed += 1;
+    }
+  }
+  return { removed };
+}
+
+export function stopWorker(id) {
+  const worker = getWorker(id);
+  if (!worker) return { error: `Worker not found: ${id}` };
+  worker.status = 'stopped';
+  worker.updatedAt = new Date().toISOString();
+  worker.events = [
+    ...(worker.events || []).slice(-39),
+    { type: 'system', text: '任务已被手动停止', ts: worker.updatedAt },
+  ];
+  saveWorker(worker);
+
+  terminateWorkerProcesses(worker);
+  worker.pid = null;
+  worker.daemonPid = null;
+  saveWorker(worker);
+  return getWorker(id);
+}
+
+function readFileTailBytes(filePath, limitBytes) {
+  if (!existsSync(filePath) || limitBytes <= 0) return { text: '', bytesRead: 0, ino: null };
+  let fd;
+  try {
+    fd = openSync(filePath, 'r');
+    const st = fstatSync(fd);
+    if (st.size === 0) return { text: '', bytesRead: 0, ino: st.ino };
+    const readBytes = Math.min(st.size, limitBytes);
+    const offset = st.size - readBytes;
+    const buf = Buffer.allocUnsafe(readBytes);
+    readSync(fd, buf, 0, readBytes, offset);
+    let text = buf.toString('utf8');
+    if (offset > 0) {
+      const firstNewline = text.indexOf('\n');
+      if (firstNewline >= 0) {
+        text = text.slice(firstNewline + 1);
+      }
+    }
+    return { text, bytesRead: readBytes, ino: st.ino };
+  } catch {
+    return { text: '', bytesRead: 0, ino: null };
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function readWorkerLogTail(id, maxLines = 80, maxBytes = 64 * 1024) {
+  const logFile = workerLogPath(id);
+  const candidates = [logFile];
+  for (let i = 1; i <= DEFAULT_MAX_LOG_BACKUPS; i += 1) {
+    candidates.push(`${logFile}.${i}`);
+  }
+  const seenInos = new Set();
+  const segments = [];
+  let remainingBytes = maxBytes;
+  let totalLines = 0;
+
+  for (const file of candidates) {
+    if (remainingBytes <= 0 || totalLines >= maxLines) break;
+    const res = readFileTailBytes(file, remainingBytes);
+    if (res.ino !== null && seenInos.has(res.ino)) continue;
+    if (res.ino !== null) seenInos.add(res.ino);
+    if (!res.text) continue;
+    segments.unshift(res.text);
+    remainingBytes -= res.bytesRead;
+    totalLines += res.text.split(/\r?\n/).length;
+  }
+
+  if (segments.length === 0) return '';
+  let combined = '';
+  for (const seg of segments) {
+    combined = combined ? `${combined}${combined.endsWith('\n') ? '' : '\n'}${seg}` : seg;
+  }
+  const lines = combined.split(/\r?\n/);
+  return lines.slice(-maxLines).join('\n');
+}
+
+export function isGitRepo(dir) {
+  if (!dir || !existsSync(dir)) return false;
+  try {
+    const out = execFileSync('git', ['-C', dir, '--no-optional-locks', 'rev-parse', '--is-inside-work-tree'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    });
+    return out.trim() === 'true';
+  } catch {
+    return false;
+  }
+}
+
+export function getGitDiffSummary(dir, worker = null) {
+  const inspectDir =
+    worker?.worktreePath && existsSync(worker.worktreePath) ? worker.worktreePath : dir;
+
+  if (!inspectDir || !existsSync(inspectDir)) {
+    return { isGit: false, error: `目录不存在: ${inspectDir}` };
+  }
+  if (!isGitRepo(inspectDir)) {
+    return { isGit: false, cwd: inspectDir, status: '', stat: '', diff: '' };
+  }
+  const safeGitPrefix = [
+    '-C',
+    inspectDir,
+    '--no-optional-locks',
+    '-c',
+    'core.fsmonitor=false',
+    '-c',
+    'diff.external=',
+  ];
+  const runGit = (args) => {
+    return execFileSync('git', [...safeGitPrefix, ...args], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 5000,
+    }).trimEnd();
+  };
+  try {
+    const hasHead = (() => {
+      try {
+        execFileSync('git', [...safeGitPrefix, 'rev-parse', '--verify', 'HEAD'], {
+          stdio: ['ignore', 'ignore', 'ignore'],
+          timeout: 3000,
+        });
+        return true;
+      } catch {
+        return false;
+      }
+    })();
+    const baseRef = worker?.baseCommit && hasHead ? worker.baseCommit : 'HEAD';
+    const branch = hasHead ? runGit(['rev-parse', '--abbrev-ref', 'HEAD']) : '(no commits)';
+    const status = runGit(['status', '--short']);
+    const stat = hasHead
+      ? runGit(['diff', '--no-ext-diff', '--no-textconv', '--stat', baseRef])
+      : runGit(['diff', '--no-ext-diff', '--no-textconv', '--stat', '--cached']);
+    let diff = hasHead
+      ? runGit(['diff', '--no-ext-diff', '--no-textconv', baseRef])
+      : [
+          runGit(['diff', '--no-ext-diff', '--no-textconv', '--cached']),
+          runGit(['diff', '--no-ext-diff', '--no-textconv']),
+        ]
+          .filter(Boolean)
+          .join('\n');
+    if (diff.length > 16000) {
+      diff = `${diff.slice(0, 16000)}\n\n... (diff 已截断，共 ${diff.length} 字符)`;
+    }
+    const worktrees = listGitWorktrees(dir || inspectDir);
+    return {
+      isGit: true,
+      cwd: dir || inspectDir,
+      inspectPath: inspectDir,
+      isWorktree: Boolean(worker?.worktreePath && resolve(inspectDir) === resolve(worker.worktreePath)),
+      branch,
+      status,
+      stat,
+      diff,
+      worktrees,
+    };
+  } catch (err) {
+    return {
+      isGit: true,
+      cwd: dir || inspectDir,
+      inspectPath: inspectDir,
+      error: `Git 检查失败: ${err?.stderr?.toString?.() || err?.message || String(err)}`,
+    };
+  }
+}
+
+let cachedLoginStatus = { value: '', state: 'checking', checkedAt: 0 };
+let loginRefreshInFlight = false;
+const LOGIN_CACHE_TTL_MS = 30_000;
+
+function parseLoginProbeResult(stdout, stderr, exitCode, err) {
+  const combined = [stdout, stderr]
+    .filter(Boolean)
+    .join('\n')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !isBenignConfigWarning(l))
+    .join(' ');
+  const isExplicitLoggedOut = /\bnot\s+logged\s+in\b/i.test(combined);
+  const isExplicitLoggedIn = !isExplicitLoggedOut && /\blogged\s+in\b/i.test(combined);
+
+  if (isExplicitLoggedIn) {
+    return { value: combined, state: 'logged_in' };
+  }
+  if (isExplicitLoggedOut) {
+    return { value: combined, state: 'logged_out' };
+  }
+  if (err) {
+    return { value: combined || String(err.message || 'Not checked').trim(), state: 'logged_out' };
+  }
+  if (exitCode === 0) {
+    return { value: combined || 'Logged in', state: 'logged_in' };
+  }
+  return { value: combined || `Not logged in (exit ${exitCode ?? 'unknown'})`, state: 'logged_out' };
+}
+
+function scheduleAsyncLoginRefresh() {
+  if (loginRefreshInFlight) return;
+  loginRefreshInFlight = true;
+  try {
+    execFile(
+      resolveCodexBin(),
+      ['login', 'status'],
+      { encoding: 'utf8', timeout: 4000 },
+      (err, stdout, stderr) => {
+        loginRefreshInFlight = false;
+        const exitCode = err && typeof err.code === 'number' ? err.code : err ? 1 : 0;
+        const parsed = parseLoginProbeResult(stdout, stderr, exitCode, err);
+        cachedLoginStatus = { ...parsed, checkedAt: Date.now() };
+      }
+    );
+  } catch {
+    loginRefreshInFlight = false;
+  }
+}
+
+function readCachedLoginStatus(force = false) {
+  const now = Date.now();
+  const hasCache = Boolean(cachedLoginStatus.value);
+  const isFresh = hasCache && now - cachedLoginStatus.checkedAt < LOGIN_CACHE_TTL_MS;
+  if (!force && isFresh) {
+    return cachedLoginStatus;
+  }
+  // 若已有旧缓存且非强制检查，立即返回旧值并在后台异步刷新，避免阻塞 MCP 线程
+  if (!force && hasCache) {
+    scheduleAsyncLoginRefresh();
+    return cachedLoginStatus;
+  }
+  try {
+    const res = spawnSync(resolveCodexBin(), ['login', 'status'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 3000,
+    });
+    const parsed = parseLoginProbeResult(res.stdout, res.stderr, res.status, res.error);
+    cachedLoginStatus = { ...parsed, checkedAt: now };
+  } catch (err) {
+    cachedLoginStatus = {
+      value: String(err?.stdout || err?.stderr || err?.message || 'Not checked').trim(),
+      state: 'logged_out',
+      checkedAt: now,
+    };
+  }
+  return cachedLoginStatus;
+}
+
+export function getCodexMeta({ workers = null, forceLoginCheck = false } = {}) {
+  const codexHome = process.env.CODEX_HOME || join(homedir(), '.codex');
+  const prefs = loadPrefs();
+  let defaultModel = prefs.defaultModel || 'gpt-6.2-sol';
+  let defaultEffort = prefs.defaultEffort || 'high';
+
+  const configPath = join(codexHome, 'config.toml');
+  if (!prefs.defaultModel && existsSync(configPath)) {
+    try {
+      const toml = readFileSync(configPath, 'utf8');
+      const m = toml.match(/^\s*model\s*=\s*"([^"]+)"/m);
+      if (m) defaultModel = m[1];
+      const e = toml.match(/^\s*model_reasoning_effort\s*=\s*"([^"]+)"/m);
+      if (e) defaultEffort = e[1];
+    } catch {
+      // ignore
+    }
+  }
+
+  let models = [];
+  const cachePath = join(codexHome, 'models_cache.json');
+  if (existsSync(cachePath)) {
+    try {
+      const cache = JSON.parse(readFileSync(cachePath, 'utf8'));
+      models = (cache.models || [])
+        .filter((m) => m && m.slug && m.slug !== 'codex-auto-review')
+        .map((m) => ({
+          slug: m.slug,
+          displayName: m.display_name || m.slug,
+          description: m.description || '',
+          defaultEffort: m.default_reasoning_level || 'medium',
+          efforts: (m.supported_reasoning_levels || []).map((lvl) => ({
+            effort: lvl.effort,
+            description: lvl.description || '',
+          })),
+        }));
+    } catch {
+      // ignore
+    }
+  }
+  if (models.length === 0) {
+    models = [
+      {
+        slug: defaultModel,
+        displayName: defaultModel,
+        description: 'Default Codex model',
+        defaultEffort,
+        efforts: [
+          { effort: 'low', description: '快速响应' },
+          { effort: 'medium', description: '均衡速度与深度' },
+          { effort: 'high', description: '复杂任务深度推理' },
+          { effort: 'max', description: '最大推理深度' },
+        ],
+      },
+    ];
+  }
+
+  const workspaceSet = new Set();
+  if (prefs.defaultCwd && existsSync(prefs.defaultCwd)) {
+    workspaceSet.add(prefs.defaultCwd);
+  }
+  const knownWorkers = Array.isArray(workers) ? workers : listWorkers();
+  for (const w of knownWorkers) {
+    if (w.cwd && existsSync(w.cwd)) workspaceSet.add(w.cwd);
+  }
+  const globalStatePath = join(codexHome, '.codex-global-state.json');
+  if (existsSync(globalStatePath)) {
+    try {
+      const gs = JSON.parse(readFileSync(globalStatePath, 'utf8'));
+      const savedRoots = gs['electron-saved-workspace-roots'] || gs['active-workspace-roots'] || [];
+      if (Array.isArray(savedRoots)) {
+        for (const root of savedRoots.slice(0, 8)) {
+          if (typeof root === 'string' && existsSync(root)) workspaceSet.add(root);
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (existsSync(DEFAULT_SCRATCH_DIR)) workspaceSet.add(DEFAULT_SCRATCH_DIR);
+
+  const loginProbe = readCachedLoginStatus(forceLoginCheck);
+
+  return {
+    codexBin: resolveCodexBin(),
+    loginStatus: loginProbe.value,
+    loginState: loginProbe.state,
+    defaultModel,
+    defaultEffort,
+    defaultCwd: [...workspaceSet][0] || homedir(),
+    workspaces: [...workspaceSet],
+    models,
+  };
+}
+
+function isBenignConfigWarning(message) {
+  const text = String(message || '');
+  return (
+    text.includes('unrecognized configuration setting') ||
+    text.includes('suppress_unstable_features_warning') ||
+    text.includes('skills scan reached its traversal limit') ||
+    text.includes('Reading additional input from stdin')
+  );
+}
+
+function buildCodexArgs({
+  mode = 'exec',
+  reviewTarget = 'uncommitted',
+  baseBranch = '',
+  commitSha = '',
+  prompt = '',
+  threadId,
+  cwd,
+  model,
+  effort,
+  sandbox = 'workspace-write',
+  useWorktree = false,
+  images = [],
+  skipGitCheck = false,
+  outputSchemaPath = '',
+}) {
+  if (mode === 'review') {
+    const args = ['exec', '-s', 'read-only'];
+    if (cwd) args.push('-C', cwd);
+    args.push('review', '--json');
+    if (skipGitCheck) args.push('--skip-git-repo-check');
+    if (model) args.push('-m', model);
+    if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
+
+    if (reviewTarget === 'base') {
+      if (!baseBranch) throw new Error('reviewTarget=base 时必须提供 baseBranch');
+      args.push('--base', baseBranch);
+    } else if (reviewTarget === 'commit') {
+      if (!commitSha) throw new Error('reviewTarget=commit 时必须提供 commitSha');
+      args.push('--commit', commitSha);
+    } else if (reviewTarget === 'custom') {
+      if (!prompt) throw new Error('reviewTarget=custom 时必须提供 prompt');
+      args.push('--', prompt);
+    } else if (reviewTarget === 'uncommitted') {
+      if (prompt) throw new Error('codex exec review 不支持同时传递 --uncommitted 与自定义 prompt');
+      args.push('--uncommitted');
+    } else {
+      throw new Error(`非法的 reviewTarget: ${reviewTarget}`);
+    }
+    return args;
+  }
+
+  if (!ALLOWED_SANDBOXES.has(sandbox)) {
+    throw new Error(`非法的沙盒模式: ${sandbox}`);
+  }
+
+  const args = ['exec'];
+  if (sandbox === 'read-only') {
+    args.push('-s', 'read-only');
+  } else if (sandbox === 'danger-full-access') {
+    args.push('-s', 'danger-full-access');
+  } else {
+    args.push('--approve-for-me');
+  }
+  if (!threadId && cwd) {
+    args.push('-C', cwd);
+  }
+  if (threadId) {
+    args.push('resume');
+  }
+  args.push('--json');
+  if (skipGitCheck) args.push('--skip-git-repo-check');
+  if (useWorktree && !skipGitCheck) args.push('--worktree');
+  if (model) args.push('-m', model);
+  if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
+  if (outputSchemaPath) args.push('--output-schema', outputSchemaPath);
+  for (const img of images) {
+    if (img) args.push('-i', img);
+  }
+  if (threadId) {
+    args.push('--', threadId, prompt);
+  } else {
+    args.push('--', prompt);
+  }
+  return args;
+}
+
+function appendEvent(worker, event) {
+  worker.events = [...(worker.events || []).slice(-49), { ...event, ts: new Date().toISOString() }];
+}
+
+function isStringArray(arr) {
+  return Array.isArray(arr) && arr.every((v) => typeof v === 'string');
+}
+
+function tryParseStructuredReport(text, expectStructured = false) {
+  if (!text || !expectStructured) return null;
+  try {
+    const obj = JSON.parse(text);
+    if (
+      obj &&
+      typeof obj === 'object' &&
+      !Array.isArray(obj) &&
+      ['completed', 'partial', 'blocked'].includes(obj.status) &&
+      typeof obj.summary === 'string' &&
+      isStringArray(obj.modifiedFiles) &&
+      isStringArray(obj.commandsRun) &&
+      typeof obj.checksPassed === 'boolean' &&
+      isStringArray(obj.blockers)
+    ) {
+      return obj;
+    }
+  } catch {
+    // not valid structured report JSON
+  }
+  return null;
+}
+
+function handleJsonEvent(worker, line) {
+  let evt;
+  try {
+    evt = JSON.parse(line);
+  } catch {
+    return false;
+  }
+
+  if (evt.type === 'thread.started' && evt.thread_id) {
+    worker.threadId = evt.thread_id;
+    appendEvent(worker, { type: 'thread', text: `会话已建立 (${evt.thread_id.slice(0, 8)})` });
+    return true;
+  }
+
+  if (evt.type === 'turn.started') {
+    appendEvent(worker, { type: 'turn', text: 'Codex 正在思考与执行…' });
+    return true;
+  }
+
+  if (evt.type === 'turn.completed') {
+    if (evt.usage) {
+      worker.usage = evt.usage;
+      const prev = worker.totalUsage || {
+        input_tokens: 0,
+        cached_input_tokens: 0,
+        output_tokens: 0,
+        reasoning_output_tokens: 0,
+      };
+      worker.totalUsage = {
+        input_tokens: (prev.input_tokens || 0) + (evt.usage.input_tokens || 0),
+        cached_input_tokens: (prev.cached_input_tokens || 0) + (evt.usage.cached_input_tokens || 0),
+        output_tokens: (prev.output_tokens || 0) + (evt.usage.output_tokens || 0),
+        reasoning_output_tokens:
+          (prev.reasoning_output_tokens || 0) + (evt.usage.reasoning_output_tokens || 0),
+      };
+      try {
+        recordUsageStats(worker.model, evt.usage);
+      } catch {
+        // ignore usage ledger write error
+      }
+      // 仅把本轮 usage 挂到本轮产生的 assistant 消息上
+      if (Array.isArray(worker.messages)) {
+        for (let i = worker.messages.length - 1; i >= 0; i--) {
+          if (worker.messages[i].role === 'assistant' && worker.messages[i].turnId === worker.turnId) {
+            worker.messages[i].usage = evt.usage;
+            break;
+          }
+        }
+      }
+    }
+    appendEvent(worker, { type: 'turn_done', text: '本轮执行完成' });
+    return true;
+  }
+
+  if (evt.type === 'turn.failed') {
+    const msg = evt.error?.message || evt.message || '本轮执行失败';
+    worker.error = msg;
+    appendEvent(worker, { type: 'error', text: msg });
+    return true;
+  }
+
+  if (evt.type === 'error') {
+    const msg = evt.message || evt.error?.message || JSON.stringify(evt);
+    if (!isBenignConfigWarning(msg)) {
+      worker.error = msg;
+      appendEvent(worker, { type: 'error', text: msg });
+    }
+    return true;
+  }
+
+  if (evt.type === 'item.completed' && evt.item) {
+    const item = evt.item;
+    if (item.type === 'error') {
+      if (!isBenignConfigWarning(item.message)) {
+        worker.error = item.message || '执行出错';
+        appendEvent(worker, { type: 'error', text: worker.error });
+      }
+      return true;
+    }
+
+    if (item.type === 'agent_message' && item.text) {
+      worker.lastMessage = item.text;
+      const structured = tryParseStructuredReport(item.text, Boolean(worker.expectStructuredReport));
+      if (structured) {
+        worker.structuredReport = structured;
+        if (structured.modifiedFiles.length) {
+          const merged = new Set([...(worker.changedFiles || []), ...structured.modifiedFiles]);
+          worker.changedFiles = [...merged];
+        }
+      }
+      worker.messages = [
+        ...(worker.messages || []),
+        {
+          id: randomUUID().slice(0, 8),
+          turnId: worker.turnId || null,
+          role: 'assistant',
+          text: structured
+            ? `${structured.summary}\n\n- 状态: \`${structured.status}\` · 检查通过: \`${
+                structured.checksPassed ? '是' : '否'
+              }\`${
+                structured.modifiedFiles.length
+                  ? `\n- 变更文件: ${structured.modifiedFiles.map((f) => `\`${f}\``).join(', ')}`
+                  : ''
+              }${
+                structured.blockers.length
+                  ? `\n- 阻塞项: ${structured.blockers.join('; ')}`
+                  : ''
+              }`
+            : item.text,
+          model: worker.model,
+          effort: worker.effort,
+          ts: new Date().toISOString(),
+        },
+      ];
+      appendEvent(worker, { type: 'reply', text: '收到 Codex 回复' });
+      return true;
+    }
+
+    if (item.type === 'command_execution') {
+      const cmdText = item.command || item.cmd || '运行命令';
+      appendEvent(worker, {
+        type: 'cmd',
+        text: `${cmdText} (exit ${item.exit_code ?? '?'})`,
+      });
+      return true;
+    }
+
+    if (item.type === 'file_change') {
+      const changes = Array.isArray(item.changes) ? item.changes : [];
+      const paths = changes.map((c) => c.path).filter(Boolean);
+      if (paths.length > 0) {
+        const merged = new Set([...(worker.changedFiles || []), ...paths]);
+        worker.changedFiles = [...merged];
+        appendEvent(worker, { type: 'files', text: `变更文件: ${paths.join(', ')}` });
+      }
+      return true;
+    }
+
+    if (item.type === 'reasoning' && item.text) {
+      const summary = item.text.replace(/\s+/g, ' ').slice(0, 140);
+      appendEvent(worker, { type: 'reasoning', text: summary });
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * 准备 Worker 状态与参数（供后台 detached 守护或前台同步调度共用）。
+ */
+export function prepareCodexJob({
+  workerId,
+  title,
+  prompt = '',
+  cwd,
+  model,
+  effort,
+  sandbox,
+  useWorktree,
+  source = 'sidebar',
+  images = [],
+  resumeThreadId,
+  mode = 'exec',
+  reviewTarget = 'uncommitted',
+  baseBranch = '',
+  commitSha = '',
+  outputSchemaPath = '',
+}) {
+  ensureDirs();
+  const meta = getCodexMeta();
+  const hasExplicitWorkerId = workerId !== undefined && workerId !== null && String(workerId).trim() !== '';
+  const existing = hasExplicitWorkerId ? getWorker(String(workerId).trim()) : null;
+  if (hasExplicitWorkerId && !existing) {
+    throw new Error(`Worker 不存在: ${workerId}`);
+  }
+  if (hasExplicitWorkerId && mode === 'review') {
+    throw new Error('Review 模式不可复用已有 Worker，请新建独立审查任务');
+  }
+  if (hasExplicitWorkerId && resumeThreadId && existing.threadId && resumeThreadId !== existing.threadId) {
+    throw new Error(`Worker ${existing.id} 已绑定会话 ${existing.threadId}，不可与不同的 --resume 线程混用`);
+  }
+
+  if (
+    existing &&
+    existing.status === 'running' &&
+    (isPidAlive(existing.pid) || isPidAlive(existing.daemonPid))
+  ) {
+    throw new Error(`Worker ${existing.id} 正在执行中，请等待完成或先停止后再发送。`);
+  }
+
+  const id = existing?.id || `w-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
+  const rawCwd = cwd ? resolve(cwd) : '';
+  if (existing?.threadId && rawCwd && rawCwd !== resolve(existing.cwd) && rawCwd !== resolve(existing.worktreePath || '')) {
+    throw new Error(`已建立会话的 Worker (${existing.id}) 不可切换工作目录，请新建 Worker 执行其他目录任务。`);
+  }
+
+  const effectiveCwd = existing?.cwd ? resolve(existing.cwd) : resolve(rawCwd || meta.defaultCwd || homedir());
+  if (existsSync(effectiveCwd)) {
+    if (!statSync(effectiveCwd).isDirectory()) {
+      throw new Error(`工作目录不是有效文件夹: ${effectiveCwd}`);
+    }
+  } else if (mode === 'review') {
+    throw new Error(`工作目录不存在，无法执行代码审查: ${effectiveCwd}`);
+  } else {
+    mkdirSync(effectiveCwd, { recursive: true });
+  }
+
+  const effectiveModel = model || existing?.model || meta.defaultModel;
+  const effectiveEffort = effort || existing?.effort || meta.defaultEffort;
+  const effectiveSandbox = mode === 'review' ? 'read-only' : sandbox || existing?.sandbox || 'workspace-write';
+  if (!ALLOWED_SANDBOXES.has(effectiveSandbox)) {
+    throw new Error(`非法的沙盒模式: ${effectiveSandbox}`);
+  }
+  if (source === 'sidebar' && !SIDEBAR_ALLOWED_SANDBOXES.has(effectiveSandbox)) {
+    throw new Error(`侧边栏不允许以 ${effectiveSandbox} 沙盒模式启动或续聊，请新建受限会话`);
+  }
+  const isGit = isGitRepo(effectiveCwd);
+  if (mode === 'review' && !isGit) {
+    throw new Error(`当前目录不是 Git 仓库，无法执行代码审查: ${effectiveCwd}`);
+  }
+  if (existing?.threadId && useWorktree !== undefined && Boolean(useWorktree) !== Boolean(existing.useWorktree)) {
+    throw new Error(`已建立会话的 Worker (${existing.id}) 不可切换 worktree 模式，请新建 Worker。`);
+  }
+  const effectiveWorktree =
+    mode === 'review'
+      ? false
+      : existing
+      ? Boolean(existing.useWorktree)
+      : isGit && Boolean(useWorktree);
+  const threadId = mode === 'review' ? null : resumeThreadId || existing?.threadId || null;
+  const spawnCwd =
+    existing?.worktreePath && existsSync(existing.worktreePath) ? existing.worktreePath : effectiveCwd;
+  if (!statSync(spawnCwd).isDirectory()) {
+    throw new Error(`执行目录不是有效文件夹: ${spawnCwd}`);
+  }
+
+  // 构建参数先行校验 reviewTarget / sandbox / prompt 等合法性，避免落盘脏任务
+  const args = buildCodexArgs({
+    mode,
+    reviewTarget,
+    baseBranch,
+    commitSha,
+    prompt,
+    threadId,
+    cwd: effectiveCwd,
+    model: effectiveModel,
+    effort: effectiveEffort,
+    sandbox: effectiveSandbox,
+    useWorktree: !threadId && effectiveWorktree,
+    images,
+    skipGitCheck: !isGit,
+    outputSchemaPath: mode === 'review' ? '' : outputSchemaPath,
+  });
+
+  // 仅侧边栏主动操作时记忆用户全局偏好，避免 Gemini 后台临时调度污染默认配置
+  if (source === 'sidebar') {
+    savePrefs({
+      defaultModel: effectiveModel,
+      defaultEffort: effectiveEffort,
+      defaultCwd: effectiveCwd,
+    });
+  }
+
+  const beforeWorktrees = effectiveWorktree ? listGitWorktrees(effectiveCwd).map((w) => w.path) : [];
+  const now = new Date().toISOString();
+  const turnId = randomUUID().slice(0, 8);
+  let baseCommit = existing?.baseCommit || null;
+  if (!baseCommit && isGit) {
+    try {
+      baseCommit = execFileSync(
+        'git',
+        ['-C', spawnCwd, '--no-optional-locks', 'rev-parse', 'HEAD'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }
+      ).trim();
+    } catch {
+      baseCommit = null;
+    }
+  }
+
+  const displayPrompt =
+    mode === 'review'
+      ? `[Code Review · ${reviewTarget}${baseBranch ? ` ${baseBranch}` : ''}${commitSha ? ` ${commitSha}` : ''}] ${
+          prompt || '审查代码改动中的潜在缺陷与竞态'
+        }`
+      : prompt;
+
+  const defaultTitle =
+    mode === 'review'
+      ? `Review (${shortTitleFromCwd(effectiveCwd)})`
+      : prompt.replace(/\s+/g, ' ').slice(0, 36) || `Worker ${id}`;
+
+  const worker = existing || {
+    id,
+    title: title || defaultTitle,
+    mode,
+    source,
+    cwd: effectiveCwd,
+    baseCommit,
+    worktreePath: null,
+    worktreeBranch: null,
+    model: effectiveModel,
+    effort: effectiveEffort,
+    sandbox: effectiveSandbox,
+    useWorktree: effectiveWorktree,
+    threadId: null,
+    status: 'running',
+    pid: null,
+    daemonPid: null,
+    messages: [],
+    events: [],
+    changedFiles: [],
+    artifacts: [],
+    structuredReport: null,
+    usage: null,
+    lastMessage: '',
+    error: null,
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  worker.title = title || worker.title;
+  worker.mode = mode;
+  worker.cwd = effectiveCwd;
+  worker.baseCommit = worker.baseCommit || baseCommit;
+  worker.model = effectiveModel;
+  worker.effort = effectiveEffort;
+  worker.sandbox = effectiveSandbox;
+  worker.useWorktree = effectiveWorktree;
+  worker.turnId = turnId;
+  worker.expectStructuredReport = Boolean(outputSchemaPath && mode !== 'review');
+  worker.structuredReport = null;
+  worker.lastMessage = '';
+  worker.exitCode = null;
+  worker.usage = null;
+  worker.status = 'running';
+  worker.turnStartedAt = now;
+  worker.error = null;
+  worker.updatedAt = now;
+  worker.messages = [
+    ...(worker.messages || []),
+    {
+      id: randomUUID().slice(0, 8),
+      turnId,
+      role: 'user',
+      text: displayPrompt,
+      source,
+      ts: now,
+    },
+  ];
+  appendEvent(worker, {
+    type: 'start',
+    text:
+      mode === 'review'
+        ? `启动代码审查 (${effectiveModel} / ${effectiveEffort})`
+        : threadId
+        ? `续聊执行 (${effectiveModel} / ${effectiveEffort})`
+        : `新建执行 (${effectiveModel} / ${effectiveEffort}${effectiveWorktree ? ' / worktree' : ''})`,
+  });
+  saveWorker(worker);
+
+  return {
+    id,
+    turnId,
+    args,
+    cwd: effectiveCwd,
+    spawnCwd,
+    logFile: workerLogPath(id),
+    isWorktree: effectiveWorktree,
+    beforeWorktrees,
+  };
+}
+
+function shortTitleFromCwd(p) {
+  const segs = String(p || '').split('/').filter(Boolean);
+  return segs[segs.length - 1] || 'repo';
+}
+
+function syncAndValidateTurnOwnership(worker, expectedTurnId) {
+  const latestOnDisk = readWorkerRaw(worker.id);
+  if (!latestOnDisk) {
+    return { aborted: true, reason: 'deleted', stoppedExternally: false };
+  }
+  if (expectedTurnId && latestOnDisk.turnId && latestOnDisk.turnId !== expectedTurnId) {
+    return { aborted: true, reason: 'superseded', stoppedExternally: false };
+  }
+  if (latestOnDisk.title) {
+    worker.title = latestOnDisk.title;
+  }
+  if (Array.isArray(latestOnDisk.changedFiles) && latestOnDisk.changedFiles.length) {
+    worker.changedFiles = [...new Set([...(worker.changedFiles || []), ...latestOnDisk.changedFiles])];
+  }
+  if (latestOnDisk.status === 'stopped') {
+    worker.status = 'stopped';
+    worker.pid = null;
+    worker.daemonPid = null;
+    worker.error = null;
+    if (latestOnDisk.events?.length) {
+      worker.events = latestOnDisk.events;
+    }
+    return { aborted: false, reason: 'stopped', stoppedExternally: true };
+  }
+  return { aborted: false, reason: null, stoppedExternally: false };
+}
+
+export function recordDaemonStartupError(id, turnId, message) {
+  if (!id) return;
+  const worker = readWorkerRaw(id);
+  if (!worker) return;
+  if (turnId && worker.turnId && worker.turnId !== turnId) return;
+  worker.status = 'error';
+  worker.pid = null;
+  worker.daemonPid = null;
+  worker.error = message || '后台守护进程启动失败';
+  worker.updatedAt = new Date().toISOString();
+  appendEvent(worker, { type: 'error', text: worker.error });
+  saveWorker(worker);
+}
+
+/**
+ * 实际执行 Codex 子进程并实时落盘状态（供 worker-daemon.mjs 与 dispatch.mjs 共用）。
+ */
+export function executeCodexJob(spec, { recordDaemonPid = false } = {}) {
+  const { id, turnId, args, cwd, spawnCwd, logFile, isWorktree, beforeWorktrees = [] } = spec;
+  const worker = readWorkerRaw(id);
+  if (!worker) {
+    throw new Error(`Worker state missing for ${id}`);
+  }
+  if (turnId && worker.turnId && worker.turnId !== turnId) {
+    return Promise.resolve(worker);
+  }
+  if (worker.status === 'stopped') {
+    return Promise.resolve(worker);
+  }
+
+  const now = new Date().toISOString();
+  const logWriter = createLogWriter(logFile);
+  const safeWriteLog = (chunk) => {
+    if (!existsSync(workerJsonPath(id))) return;
+    logWriter.write(chunk);
+  };
+  safeWriteLog(
+    `\n=== [${now}] ${resolveCodexBin()} ${args.map((a) => JSON.stringify(a)).join(' ')} ===\n`
+  );
+
+  const runDir = spawnCwd && existsSync(spawnCwd) ? spawnCwd : cwd;
+  const child = spawn(resolveCodexBin(), args, {
+    cwd: runDir,
+    env: { ...process.env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  worker.pid = child.pid || null;
+  if (recordDaemonPid) {
+    worker.daemonPid = process.pid;
+  }
+  saveWorker(worker);
+
+  let stderrBuf = '';
+  const rl = createInterface({ input: child.stdout });
+  rl.on('line', (line) => {
+    safeWriteLog(`${line}\n`);
+    if (handleJsonEvent(worker, line)) {
+      if (isWorktree && (!worker.worktreePath || !worker.worktreeVerified)) {
+        const wt = detectWorkerWorktree(worker, beforeWorktrees);
+        if (wt && (wt.path !== worker.worktreePath || (wt.verified && !worker.worktreeVerified))) {
+          const prevPath = worker.worktreePath;
+          worker.worktreePath = wt.path;
+          worker.worktreeBranch = wt.branch;
+          worker.worktreeVerified = Boolean(wt.verified);
+          if (!prevPath || prevPath !== wt.path) {
+            appendEvent(worker, {
+              type: 'worktree',
+              text: `隔离 worktree: ${wt.branch || basename(wt.path)}`,
+            });
+          }
+        }
+      }
+      const { aborted, stoppedExternally } = syncAndValidateTurnOwnership(worker, turnId);
+      if (aborted || stoppedExternally) {
+        return;
+      }
+      worker.updatedAt = new Date().toISOString();
+      saveWorker(worker);
+    }
+  });
+
+  child.stderr.on('data', (chunk) => {
+    const text = chunk.toString('utf8');
+    stderrBuf = (stderrBuf + text).slice(-MAX_STDERR_BUF_CHARS);
+    safeWriteLog(text);
+  });
+
+  return new Promise((resolveDone) => {
+    child.on('error', (err) => {
+      const { aborted, stoppedExternally } = syncAndValidateTurnOwnership(worker, turnId);
+      if (aborted) {
+        resolveDone(getWorker(id) || worker);
+        return;
+      }
+      if (!stoppedExternally) {
+        worker.status = 'error';
+        worker.error = err.message;
+        appendEvent(worker, { type: 'error', text: err.message });
+      }
+      worker.pid = null;
+      worker.daemonPid = null;
+      worker.updatedAt = new Date().toISOString();
+      saveWorker(worker);
+      resolveDone(getWorker(id) || worker);
+    });
+
+    child.on('close', (code, signal) => {
+      rl.close();
+      const { aborted, stoppedExternally } = syncAndValidateTurnOwnership(worker, turnId);
+      if (aborted) {
+        resolveDone(getWorker(id) || worker);
+        return;
+      }
+      if (worker.status === 'stopped' || stoppedExternally) {
+        worker.status = 'stopped';
+        worker.pid = null;
+        worker.daemonPid = null;
+        worker.error = null;
+        worker.updatedAt = new Date().toISOString();
+        saveWorker(worker);
+        resolveDone(getWorker(id) || worker);
+        return;
+      }
+
+      if (isWorktree && !worker.worktreePath) {
+        const wt = detectWorkerWorktree(worker, beforeWorktrees);
+        if (wt) {
+          worker.worktreePath = wt.path;
+          worker.worktreeBranch = wt.branch;
+        }
+      }
+
+      worker.pid = null;
+      worker.daemonPid = null;
+      worker.exitCode = code;
+      if (code === 0) {
+        worker.status = 'done';
+      } else {
+        worker.status = 'error';
+        if (!worker.error) {
+          const cleanErr = stderrBuf
+            .split(/\r?\n/)
+            .filter((l) => l.trim() && !isBenignConfigWarning(l))
+            .slice(-6)
+            .join('\n');
+          worker.error = cleanErr || `Codex exited with code ${code ?? signal ?? 'unknown'}`;
+        }
+      }
+      worker.updatedAt = new Date().toISOString();
+      saveWorker(worker);
+      resolveDone(getWorker(id) || worker);
+    });
+  });
+}
+
+/**
+ * 以 detached 独立守护进程启动 Codex 任务（刷新或关闭 MCP Server 不会中断运行中的任务）。
+ */
+export function spawnDetachedCodexJob(options) {
+  const spec = prepareCodexJob(options);
+  const jobSpecPath = resolve(join(JOBS_DIR, `${spec.id}-${Date.now()}.json`));
+  writeFileSync(jobSpecPath, JSON.stringify(spec, null, 2), { encoding: 'utf8', mode: 0o600 });
+
+  const daemonScript = join(__dirname, 'worker-daemon.mjs');
+  const daemon = spawn(process.execPath, [daemonScript, jobSpecPath], {
+    cwd: spec.spawnCwd || spec.cwd,
+    env: { ...process.env, CODEX_PANEL_DATA_DIR: DATA_DIR },
+    detached: true,
+    stdio: 'ignore',
+  });
+  daemon.on('error', (err) => {
+    recordDaemonStartupError(spec.id, spec.turnId, err?.message || String(err));
+  });
+  daemon.unref();
+
+  const w = readWorkerRaw(spec.id);
+  if (w && daemon.pid && !w.daemonPid && !w.pid && w.turnId === spec.turnId) {
+    w.daemonPid = daemon.pid;
+    saveWorker(w);
+  }
+  return getWorker(spec.id) || w;
+}
+
+/**
+ * 同步等待模式（供 Gemini dispatch.mjs 调度脚本使用）。
+ */
+export function runCodexTurn(options) {
+  const spec = prepareCodexJob(options);
+  const done = executeCodexJob(spec, { recordDaemonPid: false });
+  return { worker: getWorker(spec.id), done };
+}

@@ -1,0 +1,12 @@
+{
+  "name": "codex-panel",
+  "displayName": "Codex Commander Panel",
+  "version": "1.0.0",
+  "description": "Sidebar & side-pane multi-worker OpenAI Codex CLI console for Gemini-led orchestration, model switching, and frontend handoff.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Open the Codex Commander Panel in the side pane",
+    "Dispatch a backend task to Codex using gpt-6.2-sol",
+    "Start two parallel Codex workers in isolated worktrees"
+  ]
+}

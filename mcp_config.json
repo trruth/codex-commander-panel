@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "panel": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/server/index.mjs"
+      ],
+      "env": {
+        "CODEX_PANEL_DATA_DIR": "${PLUGIN_DATA}"
+      }
+    }
+  }
+}
