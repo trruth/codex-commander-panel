@@ -3,6 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
+  claimAutoHandoff,
   clearFinishedWorkers,
   copyArtifactToWorkspace,
   deleteWorker,
@@ -13,11 +14,13 @@ import {
   getWorker,
   listWorkers,
   readWorkerLogTail,
+  releaseAutoHandoff,
   renameWorker,
   resetUsageStats,
   savePrefs,
   spawnDetachedCodexJob,
   stopWorker,
+  touchPanelPresence,
 } from './codex-runner.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -171,6 +174,11 @@ const TOOLS = [
       properties: {
         activeWorkerId: { type: 'string' },
         includeLogFor: { type: 'string' },
+        panelId: { type: 'string' },
+        panelCwd: { type: 'string' },
+        panelVisible: { type: 'boolean' },
+        panelLastActiveAt: { type: 'number' },
+        canMessageHost: { type: 'boolean' },
       },
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -333,6 +341,40 @@ const TOOLS = [
     },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'app_claim_handoff',
+    title: 'Claim Auto Handoff Slot',
+    description: 'App-only tool: atomically claim auto-handoff delivery across panel instances to prevent duplicate notifications.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workerId: { type: 'string' },
+        turnKey: { type: 'string' },
+        panelId: { type: 'string' },
+        workerCwd: { type: 'string' },
+        visible: { type: 'boolean' },
+        lastActiveAt: { type: 'number' },
+        force: { type: 'boolean' },
+      },
+      required: ['workerId', 'turnKey'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_release_handoff',
+    title: 'Release Auto Handoff Slot',
+    description: 'App-only tool: release a claimed handoff slot when sending fails.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workerId: { type: 'string' },
+        turnKey: { type: 'string' },
+        panelId: { type: 'string' },
+      },
+      required: ['workerId', 'turnKey'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ];
 
 function toolOk(text, structuredContent) {
@@ -385,6 +427,16 @@ function handleToolCall(name, rawArgs = {}) {
     if (name === 'app_get_state') {
       const activeWorkerId = expectOptionalString(args, 'activeWorkerId') || null;
       const includeLogFor = expectOptionalString(args, 'includeLogFor');
+      const panelId = expectOptionalString(args, 'panelId');
+      if (panelId) {
+        touchPanelPresence({
+          panelId,
+          cwd: expectOptionalString(args, 'panelCwd') || '',
+          visible: expectOptionalBoolean(args, 'panelVisible', false),
+          lastActiveAt: typeof args.panelLastActiveAt === 'number' ? args.panelLastActiveAt : Date.now(),
+          canMessageHost: expectOptionalBoolean(args, 'canMessageHost', false),
+        });
+      }
       const state = buildFullState(activeWorkerId);
       if (includeLogFor) {
         state.logTail = readWorkerLogTail(includeLogFor, 100);
@@ -532,6 +584,38 @@ function handleToolCall(name, rawArgs = {}) {
       });
     }
 
+    if (name === 'app_claim_handoff') {
+      const workerId = expectOptionalString(args, 'workerId');
+      const turnKey = expectOptionalString(args, 'turnKey');
+      if (!workerId || !turnKey) {
+        return toolErr('缺少 workerId 或 turnKey');
+      }
+      const result = claimAutoHandoff({
+        workerId,
+        turnKey,
+        panelId: expectOptionalString(args, 'panelId') || '',
+        workerCwd: expectOptionalString(args, 'workerCwd') || '',
+        visible: expectOptionalBoolean(args, 'visible', false),
+        lastActiveAt: typeof args.lastActiveAt === 'number' ? args.lastActiveAt : Date.now(),
+        force: expectOptionalBoolean(args, 'force', false),
+      });
+      return toolOk(result.claimed ? 'claimed' : result.reason || 'not_claimed', result);
+    }
+
+    if (name === 'app_release_handoff') {
+      const workerId = expectOptionalString(args, 'workerId');
+      const turnKey = expectOptionalString(args, 'turnKey');
+      if (!workerId || !turnKey) {
+        return toolErr('缺少 workerId 或 turnKey');
+      }
+      const result = releaseAutoHandoff({
+        workerId,
+        turnKey,
+        panelId: expectOptionalString(args, 'panelId') || '',
+      });
+      return toolOk('ok', result);
+    }
+
     return toolErr(`Unknown tool: ${name}`);
   } catch (err) {
     return toolErr(err?.message || String(err));
@@ -584,7 +668,7 @@ function handleMessage(msg) {
         },
         serverInfo: {
           name: 'codex-panel',
-          version: '1.1.0',
+          version: '1.2.0',
         },
       },
     };

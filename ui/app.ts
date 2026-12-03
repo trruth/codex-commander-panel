@@ -144,7 +144,7 @@ const ICONS = {
   wrench: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
 };
 
-const app = new App({ name: 'Codex Commander', version: '1.1.0' }, {});
+const app = new App({ name: 'Codex Commander', version: '1.3.0' }, {});
 
 let state: PanelState = {
   meta: {
@@ -227,6 +227,175 @@ const unreadCompletedWorkers = new Map<
 >();
 const autoHandedOffTurns = new Set<string>();
 const pendingAutoHandoffTimers = new Map<string, number>();
+
+// 当前面板实例唯一 ID 与活跃时间戳（用于多对话同开时决定由哪个对话接管自动通知）
+const panelInstanceId = `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+let panelLastActiveAt = Date.now();
+function markPanelActive() {
+  panelLastActiveAt = Date.now();
+}
+function isPanelVisible(): boolean {
+  return typeof document !== 'undefined' ? document.visibilityState === 'visible' : true;
+}
+
+// 持久化滚动状态（防止轮询刷新打断用户上下滑动）
+let skeletonMounted = false;
+let stickToBottom = true;
+let userScrollActiveUntil = 0;
+let lastActiveRenderKey = '';
+const lastSlotHtml = new Map<string, string>();
+
+// 全局悬停提示小字（Floating Tooltip）控制器
+let tooltipEl: HTMLDivElement | null = null;
+let tooltipShowTimer: number | null = null;
+let tooltipTarget: HTMLElement | null = null;
+
+function ensureTooltipEl(): HTMLDivElement {
+  if (tooltipEl && document.body.contains(tooltipEl)) return tooltipEl;
+  const el = document.createElement('div');
+  el.className = 'codex-tooltip';
+  el.setAttribute('role', 'tooltip');
+  document.body.appendChild(el);
+  tooltipEl = el;
+  return el;
+}
+
+function hideTooltip() {
+  if (tooltipShowTimer !== null) {
+    window.clearTimeout(tooltipShowTimer);
+    tooltipShowTimer = null;
+  }
+  tooltipTarget = null;
+  if (tooltipEl) {
+    tooltipEl.classList.remove('visible');
+  }
+}
+
+function positionAndShowTooltip(target: HTMLElement) {
+  if (!document.body.contains(target)) {
+    hideTooltip();
+    return;
+  }
+  const text = (target.getAttribute('data-tip') || '').trim();
+  if (!text) {
+    hideTooltip();
+    return;
+  }
+  const tip = ensureTooltipEl();
+  tip.textContent = text;
+  tip.style.left = '-9999px';
+  tip.style.top = '-9999px';
+  tip.classList.remove('visible');
+
+  const rect = target.getBoundingClientRect();
+  const tipRect = tip.getBoundingClientRect();
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const gap = 7;
+  const pad = 8;
+
+  // 默认优先显示在元素下方（避免顶部栏被裁），若下方空间不足则翻转到上方
+  let top = rect.bottom + gap;
+  if (top + tipRect.height > vh - pad && rect.top - gap - tipRect.height >= pad) {
+    top = rect.top - gap - tipRect.height;
+  } else if (top + tipRect.height > vh - pad) {
+    top = Math.max(pad, vh - pad - tipRect.height);
+  }
+
+  let left = rect.left + rect.width / 2 - tipRect.width / 2;
+  left = Math.max(pad, Math.min(vw - pad - tipRect.width, left));
+
+  tip.style.left = `${Math.round(left)}px`;
+  tip.style.top = `${Math.round(top)}px`;
+  tip.classList.add('visible');
+}
+
+function scheduleTooltipFor(target: HTMLElement | null, immediate = false) {
+  if (!target) {
+    hideTooltip();
+    return;
+  }
+  const text = (target.getAttribute('data-tip') || '').trim();
+  if (!text) {
+    hideTooltip();
+    return;
+  }
+  if (tooltipTarget === target && tooltipEl?.classList.contains('visible')) {
+    return;
+  }
+  if (tooltipShowTimer !== null) {
+    window.clearTimeout(tooltipShowTimer);
+    tooltipShowTimer = null;
+  }
+  tooltipTarget = target;
+  if (immediate) {
+    positionAndShowTooltip(target);
+  } else {
+    tooltipShowTimer = window.setTimeout(() => {
+      tooltipShowTimer = null;
+      if (tooltipTarget === target) {
+        positionAndShowTooltip(target);
+      }
+    }, 180);
+  }
+}
+
+let globalListenersBound = false;
+function bindGlobalUiListeners() {
+  if (globalListenersBound) return;
+  globalListenersBound = true;
+
+  const findTipHost = (node: EventTarget | null): HTMLElement | null => {
+    const el = node instanceof HTMLElement ? node : null;
+    return el ? (el.closest('[data-tip]') as HTMLElement | null) : null;
+  };
+
+  document.addEventListener('pointerover', (e) => {
+    const host = findTipHost(e.target);
+    if (host) {
+      scheduleTooltipFor(host, false);
+    } else if (tooltipTarget) {
+      hideTooltip();
+    }
+  });
+
+  document.addEventListener('pointerout', (e) => {
+    if (!tooltipTarget) return;
+    const related = (e as PointerEvent).relatedTarget;
+    const nextHost = findTipHost(related);
+    if (nextHost !== tooltipTarget) {
+      hideTooltip();
+    }
+  });
+
+  document.addEventListener('pointerdown', () => {
+    markPanelActive();
+    hideTooltip();
+  });
+
+  document.addEventListener('focusin', (e) => {
+    markPanelActive();
+    const host = findTipHost(e.target);
+    if (host && host.matches(':focus-visible')) {
+      scheduleTooltipFor(host, true);
+    }
+  });
+
+  document.addEventListener('focusout', () => {
+    hideTooltip();
+  });
+
+  window.addEventListener('focus', markPanelActive);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      markPanelActive();
+    } else {
+      hideTooltip();
+    }
+  });
+  window.addEventListener('blur', hideTooltip);
+  window.addEventListener('resize', hideTooltip);
+}
 
 const LIGHTBOX_FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -536,7 +705,9 @@ function scheduleAutoHandoff(w: Worker, turnKey: string) {
   if (autoHandedOffTurns.has(dedupKey) || pendingAutoHandoffTimers.has(w.id)) {
     return;
   }
-  const delayMs = w.source === 'sidebar' ? 350 : 2500;
+  // 可见面板优先；后台不可见面板额外延后，尽量把自动接管权让给用户当前正在看的新对话
+  const baseDelayMs = w.source === 'sidebar' ? 350 : 2000;
+  const delayMs = isPanelVisible() ? baseDelayMs : baseDelayMs + 2200;
   const timerId = window.setTimeout(async () => {
     pendingAutoHandoffTimers.delete(w.id);
     const latest = state.workers.find((x) => x.id === w.id);
@@ -544,6 +715,26 @@ function scheduleAutoHandoff(w: Worker, turnKey: string) {
     const latestKey = `${latest.id}:${workerTurnKey(latest)}`;
     if (latestKey !== dedupKey || autoHandedOffTurns.has(dedupKey)) return;
     if (!shouldAutoHandoff(latest)) return;
+
+    // 跨面板实例原子认领：确保全系统最多只向 1 个对话（优先当前可见/最新活跃的对话）发送
+    try {
+      const claimRes = await callServer('app_claim_handoff', {
+        workerId: latest.id,
+        turnKey,
+        panelId: panelInstanceId,
+        workerCwd: latest.cwd || '',
+        visible: isPanelVisible(),
+        lastActiveAt: panelLastActiveAt,
+        force: false,
+      });
+      if (!claimRes?.structuredContent?.claimed) {
+        autoHandedOffTurns.add(dedupKey);
+        return;
+      }
+    } catch {
+      // 若旧版 server 尚未重启不支持 app_claim_handoff，则退回仅可见面板发送，尽量避免双发
+      if (!isPanelVisible()) return;
+    }
 
     autoHandedOffTurns.add(dedupKey);
     const ok = await handleHandoffToGemini(latest, { auto: true });
@@ -555,6 +746,11 @@ function scheduleAutoHandoff(w: Worker, turnKey: string) {
       }
     } else {
       autoHandedOffTurns.delete(dedupKey);
+      callServer('app_release_handoff', {
+        workerId: latest.id,
+        turnKey,
+        panelId: panelInstanceId,
+      }).catch(() => {});
     }
   }, delayMs);
   pendingAutoHandoffTimers.set(w.id, timerId);
@@ -638,7 +834,7 @@ function formatUsageBadge(u?: UsageStats | null): string {
   const cached = Number(u.cached_input_tokens || 0);
   const output = Number(u.output_tokens || 0);
   const cachePct = input > 0 && cached > 0 ? ` · 缓存${Math.round((cached / input) * 100)}%` : '';
-  return `<span class="usage-pill" title="输入 ${input} / 命中缓存 ${cached} / 输出 ${output}">↑${formatCount(
+  return `<span class="usage-pill" data-tip="Token 用量：输入 ${input} / 命中缓存 ${cached} / 输出 ${output}">↑${formatCount(
     input
   )}${cachePct} · ↓${formatCount(output)}</span>`;
 }
@@ -728,7 +924,7 @@ function renderStructuredReportCard(w: Worker): string {
         </span>
         ${
           needsFix && w.status !== 'running'
-            ? `<button type="button" class="btn btn-xs btn-danger" id="quick-fix-btn" title="让 Codex 立即修复未通过项或阻塞问题">${ICONS.wrench} 一键修复</button>`
+            ? `<button type="button" class="btn btn-xs btn-danger" id="quick-fix-btn" data-tip="让 Codex 针对未通过的自检项或阻塞问题自动修复并重新验证">${ICONS.wrench} 一键修复</button>`
             : ''
         }
       </div>
@@ -987,6 +1183,11 @@ async function refreshState(manual = false) {
     const res = await callServer('app_get_state', {
       activeWorkerId: reqWorkerId,
       includeLogFor: reqLogFor,
+      panelId: panelInstanceId,
+      panelCwd: effectiveProjectCwd(),
+      panelVisible: isPanelVisible(),
+      panelLastActiveAt: panelLastActiveAt,
+      canMessageHost,
     });
     if (res?.structuredContent) {
       if (startedBeforeToolResult && receivedToolResult && !manual) {
@@ -1119,6 +1320,7 @@ async function sendPromptToWorker(workerId: string, prompt: string) {
     ensureTimers();
   } finally {
     busySubmit = false;
+    stickToBottom = true;
     render();
     const main = document.getElementById('main-scroll');
     if (main) main.scrollTop = main.scrollHeight;
@@ -1212,6 +1414,7 @@ async function handleSubmitPrompt() {
     ensureTimers();
   } finally {
     busySubmit = false;
+    stickToBottom = true;
     render();
     const main = document.getElementById('main-scroll');
     if (main) main.scrollTop = main.scrollHeight;
@@ -1299,7 +1502,17 @@ async function handleHandoffAllDoneToGemini() {
     }
     for (const w of doneWorkers) {
       cancelPendingAutoHandoff(w.id);
-      autoHandedOffTurns.add(`${w.id}:${workerTurnKey(w)}`);
+      const tKey = workerTurnKey(w);
+      autoHandedOffTurns.add(`${w.id}:${tKey}`);
+      callServer('app_claim_handoff', {
+        workerId: w.id,
+        turnKey: tKey,
+        panelId: panelInstanceId,
+        workerCwd: w.cwd || '',
+        visible: isPanelVisible(),
+        lastActiveAt: panelLastActiveAt,
+        force: true,
+      }).catch(() => {});
       const notice = unreadCompletedWorkers.get(w.id);
       if (notice) {
         notice.bannerDismissed = true;
@@ -1313,15 +1526,79 @@ async function handleHandoffAllDoneToGemini() {
   }
 }
 
+function ensureAppSkeleton(root: HTMLElement) {
+  if (skeletonMounted && document.getElementById('main-scroll')) return;
+  root.innerHTML = `
+    <div class="app-shell" id="app-shell">
+      <header class="topbar" id="slot-topbar"></header>
+      <div class="slot-empty-hide" id="slot-progress"></div>
+      <div class="worker-bar" id="slot-worker-bar"></div>
+      <div class="slot-empty-hide" id="slot-usage-drawer"></div>
+      <main class="main-body" id="main-scroll">
+        <div class="main-slot-stack" id="slot-main-top"></div>
+        <div class="chat-list" id="slot-chat-list"></div>
+        <div class="slot-empty-hide" id="slot-live-card"></div>
+      </main>
+      <footer class="composer" id="slot-composer"></footer>
+    </div>
+    <div class="slot-empty-hide" id="slot-lightbox"></div>
+  `;
+  skeletonMounted = true;
+  lastSlotHtml.clear();
+
+  const mainEl = document.getElementById('main-scroll');
+  if (mainEl) {
+    const updateStick = () => {
+      const dist = mainEl.scrollHeight - mainEl.scrollTop - mainEl.clientHeight;
+      stickToBottom = dist < 28;
+    };
+    mainEl.addEventListener(
+      'scroll',
+      () => {
+        userScrollActiveUntil = Date.now() + 260;
+        updateStick();
+        hideTooltip();
+      },
+      { passive: true }
+    );
+    mainEl.addEventListener(
+      'wheel',
+      () => {
+        userScrollActiveUntil = Date.now() + 360;
+        hideTooltip();
+      },
+      { passive: true }
+    );
+    mainEl.addEventListener(
+      'touchstart',
+      () => {
+        userScrollActiveUntil = Date.now() + 400;
+        hideTooltip();
+      },
+      { passive: true }
+    );
+  }
+}
+
+function patchSlot(id: string, html: string): boolean {
+  if (lastSlotHtml.get(id) === html) return false;
+  const el = document.getElementById(id);
+  if (!el) return false;
+  el.innerHTML = html;
+  lastSlotHtml.set(id, html);
+  return true;
+}
+
 function render() {
   const root = document.getElementById('app');
   if (!root) return;
+  bindGlobalUiListeners();
+  ensureAppSkeleton(root);
 
   const prevPrompt = document.getElementById('prompt-input') as HTMLTextAreaElement | null;
   const prevTitle = document.getElementById('title-input') as HTMLInputElement | null;
   const prevCwd = document.getElementById('cwd-input') as HTMLInputElement | null;
   const prevRename = document.getElementById('rename-input') as HTMLInputElement | null;
-  const prevMain = document.getElementById('main-scroll') as HTMLElement | null;
   const prevBackdrop = document.getElementById('lightbox-backdrop');
   const prevActiveEl = document.activeElement as HTMLElement | null;
   const activeElId = prevActiveEl?.id || '';
@@ -1334,13 +1611,15 @@ function render() {
   if (prevRename) renameDraft = prevRename.value;
   const selStart = prevPrompt?.selectionStart ?? null;
   const selEnd = prevPrompt?.selectionEnd ?? null;
-  const prevScrollTop = prevMain ? prevMain.scrollTop : 0;
-  const wasAtBottom = prevMain
-    ? prevMain.scrollHeight - prevMain.scrollTop - prevMain.clientHeight < 28
-    : true;
 
   const w = activeWorker();
   const draftKey = w ? w.id : 'NEW';
+  const switchedView = lastActiveRenderKey !== draftKey;
+  lastActiveRenderKey = draftKey;
+  if (switchedView) {
+    stickToBottom = true;
+  }
+
   if (prevPrompt) {
     const prevDraftKey = prevPrompt.dataset?.draftKey || draftKey;
     draftPrompts.set(prevDraftKey, prevPrompt.value);
@@ -1383,18 +1662,18 @@ function render() {
             item.turnStartedAt || item.updatedAt
           )}</span>`
         : isUnread
-        ? `<span class="tab-done-badge ${notice?.status === 'error' ? 'error' : ''}" title="${
-            notice?.status === 'error' ? '执行出错' : '刚刚完成'
+        ? `<span class="tab-done-badge ${notice?.status === 'error' ? 'error' : ''}" data-tip="${
+            notice?.status === 'error' ? '该会话执行出错，点击查看详情' : '该会话刚刚完成，点击查看结果'
           }">${notice?.status === 'error' ? '!' : '✓'}</span>`
         : '';
       return `
         <div class="worker-tab ${isActive ? 'active' : ''} ${tabStateClass}">
-          <button type="button" class="worker-tab-select" data-select-worker="${esc(item.id)}" title="${esc(item.title)} (${esc(item.model)} · ${statusLabel(item.status)})">
+          <button type="button" class="worker-tab-select" data-select-worker="${esc(item.id)}" data-tip="切换会话：${esc(item.title)}（${esc(item.model)} · ${statusLabel(item.status)}）">
             ${leadingIndicator}
             <span class="worker-tab-title">${esc(item.title)}</span>
             ${trailingIndicator}
           </button>
-          <button type="button" class="worker-tab-close ${isConfirmingDel ? 'confirming' : ''}" data-delete-worker="${esc(item.id)}" aria-label="关闭 ${esc(item.title)}" title="${isConfirmingDel ? '再次点击确认关闭' : '关闭'}">${isConfirmingDel ? '确认?' : '×'}</button>
+          <button type="button" class="worker-tab-close ${isConfirmingDel ? 'confirming' : ''}" data-delete-worker="${esc(item.id)}" aria-label="关闭 ${esc(item.title)}" data-tip="${isConfirmingDel ? '再次点击确认关闭并移除此会话' : '关闭并移除此会话'}">${isConfirmingDel ? '确认?' : '×'}</button>
         </div>
       `;
     })
@@ -1418,9 +1697,12 @@ function render() {
     .map((ws) => `<option value="${esc(ws)}"></option>`)
     .join('');
 
-  let mainHtml = '';
+  let mainTopHtml = '';
+  let chatListHtml = '';
+  let liveRunningCardHtml = '';
+
   if (!w || composingNew) {
-    mainHtml = `
+    mainTopHtml = `
       <div class="empty-state">
         <div class="empty-icon">&gt;_</div>
         <p class="empty-title">${composingNew ? '新建并行 Codex Worker' : 'Codex Studio 已就绪'}</p>
@@ -1454,7 +1736,7 @@ function render() {
                           <div class="image-card">
                             <button type="button" class="image-thumb-wrap" data-artifact-path="${esc(img.path)}" ${
                               failed ? `data-retry-artifact="${esc(img.path)}"` : `data-open-lightbox="${esc(img.path)}"`
-                            } title="${failed ? '预览加载失败，点击重试' : '点击放大预览'}">
+                            } data-tip="${failed ? '预览加载失败，点击重试' : '点击放大预览图片'}">
                               ${
                                 uri
                                   ? `<img src="${uri}" alt="${esc(img.name)}" />`
@@ -1464,10 +1746,10 @@ function render() {
                               }
                             </button>
                             <div class="image-card-foot">
-                              <span class="image-name" title="${esc(img.path)}">${esc(img.name)}</span>
+                              <span class="image-name" data-tip="${esc(img.path)}">${esc(img.name)}</span>
                               <div class="action-bar">
-                                <button type="button" class="btn btn-xs btn-ghost" data-save-artifact="${esc(img.path)}" title="复制到当前项目目录">存项目</button>
-                                <button type="button" class="btn btn-xs btn-ghost" data-open-native="${esc(img.path)}" title="在标签页打开原图">打开</button>
+                                <button type="button" class="btn btn-xs btn-ghost" data-save-artifact="${esc(img.path)}" data-tip="将该图片复制到当前项目目录保存">存项目</button>
+                                <button type="button" class="btn btn-xs btn-ghost" data-open-native="${esc(img.path)}" data-tip="在 IDE 标签页中打开原图">打开</button>
                               </div>
                             </div>
                           </div>
@@ -1483,7 +1765,7 @@ function render() {
                     ${fileArtifacts
                       .map(
                         (f) =>
-                          `<button type="button" class="file-chip" data-open-native="${esc(f.path)}" title="${esc(f.path)}">${esc(f.name)}</button>`
+                          `<button type="button" class="file-chip" data-open-native="${esc(f.path)}" data-tip="点击打开文件：${esc(f.path)}">${esc(f.name)}</button>`
                       )
                       .join('')}
                   </div>`
@@ -1493,7 +1775,7 @@ function render() {
         `
         : '';
 
-    const msgsHtml = (w.messages || [])
+    chatListHtml = (w.messages || [])
       .map((m) => {
         const who =
           m.role === 'user'
@@ -1606,7 +1888,7 @@ function render() {
               <div class="action-bar">
                 ${
                   canMessageHost
-                    ? `<button type="button" class="btn btn-xs btn-primary" id="banner-handoff-btn">${ICONS.sparkles} 交给 Gemini</button>`
+                    ? `<button type="button" class="btn btn-xs btn-primary" id="banner-handoff-btn" data-tip="把本次 Codex 的执行摘要与产物发回 Gemini 主对话验收">${ICONS.sparkles} 交给 Gemini</button>`
                     : ''
                 }
                 <button type="button" class="btn btn-xs btn-ghost" id="dismiss-banner-btn">知道了</button>
@@ -1616,7 +1898,7 @@ function render() {
         })()
       : '';
 
-    const liveRunningCardHtml =
+    liveRunningCardHtml =
       w.status === 'running'
         ? (() => {
             const recentEvents = (w.events || []).slice(-3);
@@ -1637,7 +1919,7 @@ function render() {
                           .map(
                             (evt) => `
                               <div class="live-event-row">
-                                <span class="live-event-text" title="${esc(evt.text)}">• ${esc(evt.text)}</span>
+                                <span class="live-event-text" data-tip="${esc(evt.text)}">• ${esc(evt.text)}</span>
                                 <span class="live-event-ts">${esc(formatTime(evt.ts))}</span>
                               </div>
                             `
@@ -1651,7 +1933,7 @@ function render() {
           })()
         : '';
 
-    mainHtml = `
+    mainTopHtml = `
       ${completionBannerHtml}
       <div class="status-card">
         <div class="status-left">
@@ -1666,10 +1948,10 @@ function render() {
               ? `<span class="timer-pill" id="live-timer">${formatElapsed(w.turnStartedAt || w.updatedAt)}</span>`
               : ''
           }
-          ${w.mode === 'review' ? '<span class="badge badge-neutral">Review</span>' : ''}
+          ${w.mode === 'review' ? '<span class="badge badge-neutral" data-tip="只读对抗代码审查会话">Review</span>' : ''}
           ${
             w.useWorktree
-              ? `<span class="badge badge-neutral" title="${esc(w.worktreePath || '独立 worktree')}">${esc(
+              ? `<span class="badge badge-neutral" data-tip="独立 Git Worktree 隔离目录：${esc(w.worktreePath || '避免多任务修改冲突')}">${esc(
                   w.worktreeBranch || 'worktree'
                 )}</span>`
               : ''
@@ -1679,14 +1961,16 @@ function render() {
         <div class="action-bar">
           ${
             w.status === 'running'
-              ? `<button type="button" class="btn btn-xs btn-danger" id="stop-worker-btn">${ICONS.stop} 停止</button>`
+              ? `<button type="button" class="btn btn-xs btn-danger" id="stop-worker-btn" data-tip="立即停止当前正在运行的 Codex 任务">${ICONS.stop} 停止</button>`
               : ''
           }
-          <button type="button" class="btn btn-icon" id="rename-worker-btn" title="重命名会话">${ICONS.edit}</button>
-          <button type="button" class="btn btn-icon ${showDiffDrawer && diffWorkerId === w.id ? 'active' : ''}" id="toggle-diff-btn" title="查看 Git Diff">${ICONS.diff}</button>
-          <button type="button" class="btn btn-icon ${showLogDrawer && logWorkerId === w.id ? 'active' : ''}" id="toggle-log-btn" title="查看原始执行日志">${ICONS.terminal}</button>
+          <button type="button" class="btn btn-icon" id="rename-worker-btn" aria-label="重命名会话" data-tip="重命名当前会话标题">${ICONS.edit}</button>
+          <button type="button" class="btn btn-icon ${showDiffDrawer && diffWorkerId === w.id ? 'active' : ''}" id="toggle-diff-btn" aria-label="查看 Git Diff" data-tip="查看当前工作区或 Worktree 的 Git 代码改动对比">${ICONS.diff}</button>
+          <button type="button" class="btn btn-icon ${showLogDrawer && logWorkerId === w.id ? 'active' : ''}" id="toggle-log-btn" aria-label="查看原始执行日志" data-tip="展开/收起 Codex 原始命令行执行日志">${ICONS.terminal}</button>
           <button type="button" class="btn btn-xs btn-handoff" id="handoff-btn" ${
-            canMessageHost ? '' : 'disabled title="请在对话右侧辅助栏中打开以启用一键转交"'
+            canMessageHost
+              ? 'data-tip="把当前 Codex 的结果、改动与图片产物发回 Gemini 主对话验收"'
+              : 'disabled data-tip="请在对话右侧辅助栏中打开面板以启用一键转交"'
           }>${ICONS.sparkles} 交给 Gemini</button>
         </div>
         ${
@@ -1705,8 +1989,6 @@ function render() {
       ${diffDrawerHtml}
       ${logDrawerHtml}
       ${renderTimelineCard(w)}
-      <div class="chat-list">${msgsHtml}</div>
-      ${liveRunningCardHtml}
     `;
   }
 
@@ -1720,9 +2002,9 @@ function render() {
             <div class="lightbox-bar">
               <span class="lightbox-title">${esc(lightboxArtifact.path)}</span>
               <div class="action-bar">
-                <button type="button" class="btn btn-xs" data-save-artifact="${esc(lightboxArtifact.path)}">存到项目</button>
-                <button type="button" class="btn btn-xs" data-open-native="${esc(lightboxArtifact.path)}">原生打开原图</button>
-                <button type="button" class="btn btn-xs" data-copy-path="${esc(lightboxArtifact.path)}">复制路径</button>
+                <button type="button" class="btn btn-xs" data-save-artifact="${esc(lightboxArtifact.path)}" data-tip="将此图片复制到项目目录中保存">存到项目</button>
+                <button type="button" class="btn btn-xs" data-open-native="${esc(lightboxArtifact.path)}" data-tip="在 IDE 原生标签页中打开原图">原生打开原图</button>
+                <button type="button" class="btn btn-xs" data-copy-path="${esc(lightboxArtifact.path)}" data-tip="复制该文件的绝对路径">复制路径</button>
                 <button type="button" class="btn btn-xs btn-primary" id="close-lightbox-btn">关闭</button>
               </div>
             </div>
@@ -1755,215 +2037,289 @@ function render() {
 
   const isCurrentRunning = Boolean(w && !composingNew && w.status === 'running');
 
-  root.innerHTML = `
-    <div class="app-shell" ${lightboxArtifact ? 'aria-hidden="true" inert' : ''}>
-      <header class="topbar">
-        <div class="brand">
-          <div class="brand-mark">&gt;_</div>
-          <div class="brand-meta">
-            <span class="brand-title">Codex</span>
-            ${
-              runningCount > 0
-                ? `<span class="brand-running-pill" title="当前有 ${runningCount} 个 Codex 任务正在后台运行">
-                    <span class="spinner sm" aria-hidden="true"></span>
-                    <span>${runningCount} 进行中</span>
-                  </span>`
-                : `<span class="brand-sub" title="${esc(loginRaw)}">
-                    <span class="dot ${authDotClass}"></span>
-                    <span>${esc(authLabel)}</span>
-                  </span>`
-            }
-          </div>
-        </div>
-        <div class="topbar-actions">
-          ${
-            finishedCount > 0
-              ? `<button type="button" class="btn btn-icon" id="clear-finished-btn" title="清理已完成会话">${ICONS.trash}</button>`
-              : ''
-          }
-          <button type="button" class="btn btn-icon ${showUsageDrawer ? 'active' : ''}" id="toggle-usage-btn" title="Token 用量统计">${ICONS.chart}</button>
-          <button type="button" class="btn btn-icon" id="start-review-btn" title="只读对抗代码审查 (codex exec review)">${ICONS.shield}</button>
-          <button type="button" class="btn btn-icon" id="refresh-btn" title="刷新状态">${ICONS.refresh}</button>
-          <button type="button" class="btn btn-xs btn-primary" id="new-worker-btn">${ICONS.plus} 新建</button>
-        </div>
-      </header>
-      ${runningCount > 0 ? '<div class="running-progress-bar" aria-label="任务运行中"></div>' : ''}
-
-      <div class="worker-bar">
-        <div class="worker-strip">
-          ${tabsHtml || '<span class="hint">暂无会话 · 点右上角新建或直接输入指令</span>'}
-        </div>
+  const topbarHtml = `
+    <div class="brand">
+      <div class="brand-mark">&gt;_</div>
+      <div class="brand-meta">
+        <span class="brand-title">Codex</span>
         ${
-          canMessageHost && doneCount >= 2
-            ? `<button type="button" class="btn btn-xs btn-handoff" id="handoff-all-btn" title="将所有已完成的 Worker 汇总交给 Gemini 统一验收">${ICONS.sparkles} 全部验收 (${doneCount})</button>`
-            : ''
+          runningCount > 0
+            ? `<span class="brand-running-pill" data-tip="当前有 ${runningCount} 个 Codex 任务正在后台并行运行">
+                <span class="spinner sm" aria-hidden="true"></span>
+                <span>${runningCount} 进行中</span>
+              </span>`
+            : `<span class="brand-sub" data-tip="${esc(loginRaw || 'Codex 本机登录状态')}">
+                <span class="dot ${authDotClass}"></span>
+                <span>${esc(authLabel)}</span>
+              </span>`
         }
       </div>
-
-      ${renderUsageDrawerHtml()}
-
-      <main class="main-body" id="main-scroll">
-        ${mainHtml}
-      </main>
-
-      <footer class="composer">
-        ${
-          showConfigDrawer
-            ? `
-          <div class="composer-settings-drawer">
-            <div class="controls-grid">
-              <div>
-                <label class="field-label">模型</label>
-                <select class="select" id="model-select">${modelsOptionsHtml}</select>
-              </div>
-              <div>
-                <label class="field-label">推理强度</label>
-                <select class="select" id="effort-select">${effortsOptionsHtml}</select>
-              </div>
-            </div>
-            <div class="controls-row">
-              <input class="input" id="cwd-input" list="workspace-list" placeholder="项目工作目录路径" value="${esc(selectedCwd)}" style="flex:1;min-width:140px;" />
-              <datalist id="workspace-list">${workspaceDatalist}</datalist>
-              ${
-                !w || composingNew
-                  ? `<label class="check-pill" title="Git 仓库下开启独立 worktree，避免多开冲突">
-                      <input type="checkbox" id="worktree-check" ${selectedWorktree ? 'checked' : ''} />
-                      worktree
-                    </label>`
-                  : ''
-              }
-            </div>
-          </div>
-        `
-            : ''
-        }
-        ${toastText ? `<div class="composer-toast">${esc(toastText)}</div>` : ''}
-        ${
-          !w || composingNew
-            ? `<input class="input" id="title-input" placeholder="会话标题（可选，如：后端 API）" />`
-            : ''
-        }
-        <div class="composer-box">
-          <textarea class="textarea" id="prompt-input" rows="2" data-draft-key="${esc(draftKey)}" placeholder="${
-            !w || composingNew
-              ? '给 Codex 下达指令（Enter 发送，Shift+Enter 换行）...'
-              : isCurrentRunning
-              ? '任务执行中，可先在此预写下一轮追问…'
-              : '继续向当前 Codex 追问或下发下一步（Enter 发送）...'
-          }"></textarea>
-          <div class="composer-toolbar">
-            <div class="pill-group">
-              <button type="button" class="meta-pill" id="toggle-config-btn" title="切换模型与推理强度">
-                ${ICONS.sliders} ${esc(selectedModel)} · ${esc(selectedEffort)}
-              </button>
-              <button type="button" class="meta-pill" id="toggle-config-cwd-btn" title="${esc(selectedCwd)}">
-                ${ICONS.folder} ${esc(shortPathName(selectedCwd))}
-              </button>
-              <button
-                type="button"
-                class="meta-pill ${autoHandoffMode === 'off' ? 'auto-off' : 'auto-on'}"
-                id="toggle-auto-handoff-btn"
-                title="${esc(
-                  autoHandoffMode === 'cwd'
-                    ? `仅自动接管当前项目 (${shortPathName(effectiveProjectCwd())}) 的完成任务，避免跨对话串通知；点击切换模式`
-                    : autoHandoffMode === 'sidebar'
-                    ? `仅自动接管当前项目 (${shortPathName(effectiveProjectCwd())}) 在侧边栏发起的任务；点击切换模式`
-                    : autoHandoffMode === 'all'
-                    ? '所有项目的 Codex 任务完成后都会自动通知当前主对话；点击切换模式'
-                    : '已关闭自动接管，仅手动点击「交给 Gemini」；点击开启'
-                )}"
-              >
-                ${ICONS.zap} ${esc(autoHandoffLabel(autoHandoffMode))}
-              </button>
-              ${
-                (!w || composingNew) && selectedWorktree
-                  ? '<span class="badge badge-neutral">worktree</span>'
-                  : ''
-              }
-            </div>
-            ${
-              isCurrentRunning
-                ? `<button type="button" class="btn btn-xs btn-danger" id="composer-stop-btn" title="停止当前运行中的 Codex">${ICONS.stop} 停止</button>`
-                : `<button type="button" class="btn btn-xs btn-primary" id="send-btn" ${busySubmit ? 'disabled' : ''}>
-                    ${ICONS.send} ${busySubmit ? '启动中...' : w && !composingNew ? '发送' : '启动'}
-                  </button>`
-            }
-          </div>
-        </div>
-      </footer>
     </div>
-    ${lightboxHtml}
+    <div class="topbar-actions">
+      ${
+        finishedCount > 0
+          ? `<button type="button" class="btn btn-icon" id="clear-finished-btn" aria-label="清理已完成会话" data-tip="清理所有已完成或出错的会话（不影响历史 Token 用量统计）">${ICONS.trash}</button>`
+          : ''
+      }
+      <button type="button" class="btn btn-icon ${showUsageDrawer ? 'active' : ''}" id="toggle-usage-btn" aria-label="Token 用量统计" data-tip="查看今日、近 7 天及累计 Token 用量与按模型统计">${ICONS.chart}</button>
+      <button type="button" class="btn btn-icon" id="start-review-btn" aria-label="只读代码审查" data-tip="发起只读对抗代码审查：检查当前未提交代码改动并指出潜在问题">${ICONS.shield}</button>
+      <button type="button" class="btn btn-icon" id="refresh-btn" aria-label="刷新状态" data-tip="立即刷新所有 Codex 会话状态与最新日志">${ICONS.refresh}</button>
+      <button type="button" class="btn btn-xs btn-primary" id="new-worker-btn" data-tip="新建一个并行 Codex 会话（可同时运行多个任务）">${ICONS.plus} 新建</button>
+    </div>
   `;
 
-  bindEvents();
+  const progressHtml = runningCount > 0 ? '<div class="running-progress-bar" aria-label="任务运行中"></div>' : '';
 
-  const nextPrompt = document.getElementById('prompt-input') as HTMLTextAreaElement | null;
-  const nextTitle = document.getElementById('title-input') as HTMLInputElement | null;
-  const nextCwd = document.getElementById('cwd-input') as HTMLInputElement | null;
-  const nextMain = document.getElementById('main-scroll') as HTMLElement | null;
-  if (nextPrompt && draftPrompt) nextPrompt.value = draftPrompt;
-  autoResizePrompt(nextPrompt);
-  if (nextTitle && draftTitle) nextTitle.value = draftTitle;
-  if (nextCwd && draftCwd && activeElId === 'cwd-input') nextCwd.value = draftCwd;
-  if (lightboxArtifact) {
+  const workerBarHtml = `
+    <div class="worker-strip">
+      ${tabsHtml || '<span class="hint">暂无会话 · 点右上角新建或直接输入指令</span>'}
+    </div>
+    ${
+      canMessageHost && doneCount >= 2
+        ? `<button type="button" class="btn btn-xs btn-handoff" id="handoff-all-btn" data-tip="将所有已完成的 Codex 任务汇总发给 Gemini 主对话统一验收">${ICONS.sparkles} 全部验收 (${doneCount})</button>`
+        : ''
+    }
+  `;
+
+  const usageDrawerHtml = renderUsageDrawerHtml();
+
+  const autoHandoffTip =
+    autoHandoffMode === 'cwd'
+      ? `自动接管（当前项目）：仅将当前项目 (${shortPathName(effectiveProjectCwd())}) 完成的任务自动发回当前活跃对话，点击切换模式`
+      : autoHandoffMode === 'sidebar'
+      ? `自动接管（仅面板）：仅自动发回当前项目 (${shortPathName(effectiveProjectCwd())}) 在面板发起的任务，点击切换模式`
+      : autoHandoffMode === 'all'
+      ? '自动接管（全部）：所有项目任务完成后都会自动发回当前活跃对话，点击切换模式'
+      : '自动接管已关闭：任务完成后不自动发送，需手动点击「交给 Gemini」，点击开启';
+
+  const composerHtml = `
+    ${
+      showConfigDrawer
+        ? `
+      <div class="composer-settings-drawer">
+        <div class="controls-grid">
+          <div>
+            <label class="field-label">模型</label>
+            <select class="select" id="model-select">${modelsOptionsHtml}</select>
+          </div>
+          <div>
+            <label class="field-label">推理强度</label>
+            <select class="select" id="effort-select">${effortsOptionsHtml}</select>
+          </div>
+        </div>
+        <div class="controls-row">
+          <input class="input" id="cwd-input" list="workspace-list" placeholder="项目工作目录路径" value="${esc(selectedCwd)}" style="flex:1;min-width:140px;" />
+          <datalist id="workspace-list">${workspaceDatalist}</datalist>
+          ${
+            !w || composingNew
+              ? `<label class="check-pill" data-tip="在 Git 仓库下为新会话创建独立 worktree 目录与分支，避免多开修改冲突">
+                  <input type="checkbox" id="worktree-check" ${selectedWorktree ? 'checked' : ''} />
+                  worktree
+                </label>`
+              : ''
+          }
+        </div>
+      </div>
+    `
+        : ''
+    }
+    ${toastText ? `<div class="composer-toast">${esc(toastText)}</div>` : ''}
+    ${
+      !w || composingNew
+        ? `<input class="input" id="title-input" placeholder="会话标题（可选，如：后端 API）" />`
+        : ''
+    }
+    <div class="composer-box">
+      <textarea class="textarea" id="prompt-input" rows="2" data-draft-key="${esc(draftKey)}" placeholder="${
+        !w || composingNew
+          ? '给 Codex 下达指令（Enter 发送，Shift+Enter 换行）...'
+          : isCurrentRunning
+          ? '任务执行中，可先在此预写下一轮追问…'
+          : '继续向当前 Codex 追问或下发下一步（Enter 发送）...'
+      }"></textarea>
+      <div class="composer-toolbar">
+        <div class="pill-group">
+          <button type="button" class="meta-pill" id="toggle-config-btn" data-tip="展开设置：切换 Codex 模型与推理强度">
+            ${ICONS.sliders} ${esc(selectedModel)} · ${esc(selectedEffort)}
+          </button>
+          <button type="button" class="meta-pill" id="toggle-config-cwd-btn" data-tip="点击修改项目工作目录（当前：${esc(selectedCwd || '未设置')}）">
+            ${ICONS.folder} ${esc(shortPathName(selectedCwd))}
+          </button>
+          <button
+            type="button"
+            class="meta-pill ${autoHandoffMode === 'off' ? 'auto-off' : 'auto-on'}"
+            id="toggle-auto-handoff-btn"
+            data-tip="${esc(autoHandoffTip)}"
+          >
+            ${ICONS.zap} ${esc(autoHandoffLabel(autoHandoffMode))}
+          </button>
+          ${
+            (!w || composingNew) && selectedWorktree
+              ? '<span class="badge badge-neutral" data-tip="已开启 Git Worktree 隔离，防止多任务并行改坏同一分支">worktree</span>'
+              : ''
+          }
+        </div>
+        ${
+          isCurrentRunning
+            ? `<button type="button" class="btn btn-xs btn-danger" id="composer-stop-btn" data-tip="强制停止当前正在运行的 Codex 任务">${ICONS.stop} 停止</button>`
+            : `<button type="button" class="btn btn-xs btn-primary" id="send-btn" data-tip="发送指令给 Codex（Enter 发送，Shift+Enter 换行）" ${busySubmit ? 'disabled' : ''}>
+                ${ICONS.send} ${busySubmit ? '启动中...' : w && !composingNew ? '发送' : '启动'}
+              </button>`
+        }
+      </div>
+    </div>
+  `;
+
+  const shellEl = document.getElementById('app-shell');
+  if (shellEl) {
+    if (lightboxArtifact) {
+      shellEl.setAttribute('aria-hidden', 'true');
+      shellEl.setAttribute('inert', '');
+    } else {
+      shellEl.removeAttribute('aria-hidden');
+      shellEl.removeAttribute('inert');
+    }
+  }
+
+  const topbarChanged = patchSlot('slot-topbar', topbarHtml);
+  patchSlot('slot-progress', progressHtml);
+  const workerBarChanged = patchSlot('slot-worker-bar', workerBarHtml);
+  const usageChanged = patchSlot('slot-usage-drawer', usageDrawerHtml);
+  const mainTopChanged = patchSlot('slot-main-top', mainTopHtml);
+  const chatChanged = patchSlot('slot-chat-list', chatListHtml);
+  const liveChanged = patchSlot('slot-live-card', liveRunningCardHtml);
+  const composerChanged = patchSlot('slot-composer', composerHtml);
+  const lightboxChanged = patchSlot('slot-lightbox', lightboxHtml);
+
+  if (topbarChanged) bindTopbarEvents();
+  if (workerBarChanged) bindWorkerBarEvents();
+  if (usageChanged) bindUsageEvents();
+  if (mainTopChanged) bindMainTopEvents();
+  if (chatChanged) bindChatEvents();
+  if (composerChanged) bindComposerEvents();
+  if (lightboxChanged) bindLightboxEvents();
+
+  if (composerChanged) {
+    const nextPrompt = document.getElementById('prompt-input') as HTMLTextAreaElement | null;
+    const nextTitle = document.getElementById('title-input') as HTMLInputElement | null;
+    const nextCwd = document.getElementById('cwd-input') as HTMLInputElement | null;
+    if (nextPrompt && draftPrompt) nextPrompt.value = draftPrompt;
+    autoResizePrompt(nextPrompt);
+    if (nextTitle && draftTitle) nextTitle.value = draftTitle;
+    if (nextCwd && draftCwd && activeElId === 'cwd-input') nextCwd.value = draftCwd;
+  }
+
+  if (lightboxArtifact && lightboxChanged) {
     const focusables = getLightboxFocusables();
     const target =
       (prevLightboxFocusIdx >= 0 ? focusables[prevLightboxFocusIdx] : null) ||
       document.getElementById('close-lightbox-btn') ||
       focusables[0] ||
       document.getElementById('lightbox-backdrop');
-    target?.focus?.();
-  } else if (activeElId) {
+    target?.focus?.({ preventScroll: true });
+  } else if (
+    activeElId &&
+    ((composerChanged && (activeElId === 'prompt-input' || activeElId === 'title-input' || activeElId === 'cwd-input')) ||
+      (mainTopChanged && activeElId === 'rename-input'))
+  ) {
     const refocus = document.getElementById(activeElId) as HTMLTextAreaElement | HTMLInputElement | null;
     if (refocus) {
-      refocus.focus();
-      if (activeElId === 'prompt-input' && selStart !== null && selEnd !== null && nextPrompt) {
-        nextPrompt.setSelectionRange(selStart, selEnd);
+      refocus.focus({ preventScroll: true });
+      if (activeElId === 'prompt-input' && selStart !== null && selEnd !== null) {
+        refocus.setSelectionRange(selStart, selEnd);
       }
     }
   }
-  if (nextMain) {
-    nextMain.scrollTop = wasAtBottom ? nextMain.scrollHeight : prevScrollTop;
+
+  const mainEl = document.getElementById('main-scroll');
+  if (mainEl) {
+    if (switchedView) {
+      mainEl.scrollTop = mainEl.scrollHeight;
+    } else if (stickToBottom && Date.now() >= userScrollActiveUntil && (chatChanged || liveChanged)) {
+      mainEl.scrollTop = mainEl.scrollHeight;
+    }
   }
 }
 
-function bindEvents() {
+const stopActiveWorker = async () => {
+  const w = activeWorker();
+  if (!w) return;
+  const res = await callServer('app_stop_worker', { workerId: w.id });
+  if (res?.structuredContent?.state) {
+    stateGeneration += 1;
+    state = res.structuredContent.state;
+    detectWorkerTransitions(state.workers);
+    ensureTimers();
+    render();
+  }
+};
+
+function bindArtifactActionButtons(container: ParentNode) {
+  container.querySelectorAll('[data-open-lightbox]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const path = (el as HTMLElement).dataset.openLightbox;
+      const w = activeWorker();
+      const found = w?.artifacts?.find((a) => a.path === path) || null;
+      if (found) openLightbox(found, el as HTMLElement);
+    });
+  });
+
+  container.querySelectorAll('[data-retry-artifact]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const path = (el as HTMLElement).dataset.retryArtifact;
+      const w = activeWorker();
+      const found = w?.artifacts?.find((a) => a.path === path);
+      if (found && w) {
+        artifactFailedSet.delete(artifactCacheKey(found));
+        ensureImagePreviews([found], w.id);
+        render();
+      }
+    });
+  });
+
+  container.querySelectorAll('[data-save-artifact]').forEach((el) => {
+    el.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const path = (el as HTMLElement).dataset.saveArtifact;
+      const w = activeWorker();
+      if (!path) return;
+      const res = await callServer('app_copy_artifact', { path, workerId: w?.id });
+      if (res?.isError) {
+        showToast(res.content?.[0]?.text || '保存失败');
+      } else {
+        if (res?.structuredContent?.state) {
+          stateGeneration += 1;
+          state = res.structuredContent.state;
+        }
+        const rel = res?.structuredContent?.relPath || '项目目录';
+        showToast(`已保存到 ${rel}`);
+      }
+    });
+  });
+
+  container.querySelectorAll('[data-open-native]').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const path = (el as HTMLElement).dataset.openNative;
+      if (path) openNativeFile(path);
+    });
+  });
+
+  container.querySelectorAll('[data-copy-path]').forEach((el) => {
+    el.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const path = (el as HTMLElement).dataset.copyPath;
+      if (path) copyText(path, '已复制产物路径');
+    });
+  });
+}
+
+function bindTopbarEvents() {
   document.getElementById('refresh-btn')?.addEventListener('click', () => refreshState(true));
   document.getElementById('toggle-usage-btn')?.addEventListener('click', () => {
     showUsageDrawer = !showUsageDrawer;
     if (!showUsageDrawer) confirmResetUsage = false;
     render();
-  });
-  document.getElementById('close-usage-btn')?.addEventListener('click', () => {
-    showUsageDrawer = false;
-    confirmResetUsage = false;
-    render();
-  });
-  document.getElementById('reset-usage-btn')?.addEventListener('click', async () => {
-    if (!confirmResetUsage) {
-      confirmResetUsage = true;
-      if (confirmResetTimer !== null) window.clearTimeout(confirmResetTimer);
-      confirmResetTimer = window.setTimeout(() => {
-        confirmResetUsage = false;
-        render();
-      }, 3000);
-      render();
-      return;
-    }
-    confirmResetUsage = false;
-    if (confirmResetTimer !== null) {
-      window.clearTimeout(confirmResetTimer);
-      confirmResetTimer = null;
-    }
-    const res = await callServer('app_reset_usage', { activeWorkerId: state.activeWorkerId || undefined });
-    if (res?.isError) {
-      showToast(res.content?.[0]?.text || '重置失败');
-    } else if (res?.structuredContent?.state) {
-      stateGeneration += 1;
-      state = res.structuredContent.state;
-      showToast('已重置 Token 用量统计');
-      render();
-    }
   });
 
   document.getElementById('start-review-btn')?.addEventListener('click', async () => {
@@ -2015,40 +2371,6 @@ function bindEvents() {
     }
   });
 
-  document.getElementById('handoff-all-btn')?.addEventListener('click', () => {
-    handleHandoffAllDoneToGemini();
-  });
-
-  const toggleConfig = () => {
-    showConfigDrawer = !showConfigDrawer;
-    render();
-  };
-  document.getElementById('toggle-config-btn')?.addEventListener('click', toggleConfig);
-  document.getElementById('toggle-config-cwd-btn')?.addEventListener('click', toggleConfig);
-
-  document.getElementById('toggle-auto-handoff-btn')?.addEventListener('click', () => {
-    const order: AutoHandoffMode[] = ['cwd', 'all', 'sidebar', 'off'];
-    const nextMode = order[(order.indexOf(autoHandoffMode) + 1) % order.length];
-    autoHandoffMode = nextMode;
-    if (nextMode === 'off') {
-      for (const workerId of Array.from(pendingAutoHandoffTimers.keys())) {
-        cancelPendingAutoHandoff(workerId);
-      }
-    }
-    callServer('app_save_prefs', { autoHandoff: nextMode }).catch(() => {});
-    const projName = shortPathName(effectiveProjectCwd());
-    showToast(
-      nextMode === 'cwd'
-        ? `已开启：仅自动接管当前项目 (${projName}) 的任务`
-        : nextMode === 'all'
-        ? '已切换：所有项目任务完成后都自动通知 Gemini'
-        : nextMode === 'sidebar'
-        ? `已切换：仅当前项目 (${projName}) 侧边栏发起的任务自动通知`
-        : '已关闭自动通知，仅手动点击「交给 Gemini」'
-    );
-    render();
-  });
-
   document.getElementById('new-worker-btn')?.addEventListener('click', () => {
     composingNew = true;
     prunePreviewQueue(null);
@@ -2059,10 +2381,19 @@ function bindEvents() {
     renamingWorkerId = null;
     syncFormFromContext(true);
     render();
-    document.getElementById('prompt-input')?.focus();
+    document.getElementById('prompt-input')?.focus({ preventScroll: true });
+  });
+}
+
+function bindWorkerBarEvents() {
+  const bar = document.getElementById('slot-worker-bar');
+  if (!bar) return;
+
+  document.getElementById('handoff-all-btn')?.addEventListener('click', () => {
+    handleHandoffAllDoneToGemini();
   });
 
-  document.querySelectorAll('[data-select-worker]').forEach((el) => {
+  bar.querySelectorAll('[data-select-worker]').forEach((el) => {
     el.addEventListener('click', () => {
       const id = (el as HTMLElement).dataset.selectWorker;
       if (!id) return;
@@ -2082,7 +2413,7 @@ function bindEvents() {
     });
   });
 
-  document.querySelectorAll('[data-delete-worker]').forEach((el) => {
+  bar.querySelectorAll('[data-delete-worker]').forEach((el) => {
     el.addEventListener('click', async (e) => {
       e.stopPropagation();
       const id = (el as HTMLElement).dataset.deleteWorker;
@@ -2128,16 +2459,45 @@ function bindEvents() {
       }
     });
   });
+}
 
-  document.querySelectorAll('[data-toggle-msg]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const key = (el as HTMLElement).dataset.toggleMsg;
-      if (!key) return;
-      if (expandedMsgIds.has(key)) expandedMsgIds.delete(key);
-      else expandedMsgIds.add(key);
-      render();
-    });
+function bindUsageEvents() {
+  document.getElementById('close-usage-btn')?.addEventListener('click', () => {
+    showUsageDrawer = false;
+    confirmResetUsage = false;
+    render();
   });
+  document.getElementById('reset-usage-btn')?.addEventListener('click', async () => {
+    if (!confirmResetUsage) {
+      confirmResetUsage = true;
+      if (confirmResetTimer !== null) window.clearTimeout(confirmResetTimer);
+      confirmResetTimer = window.setTimeout(() => {
+        confirmResetUsage = false;
+        render();
+      }, 3000);
+      render();
+      return;
+    }
+    confirmResetUsage = false;
+    if (confirmResetTimer !== null) {
+      window.clearTimeout(confirmResetTimer);
+      confirmResetTimer = null;
+    }
+    const res = await callServer('app_reset_usage', { activeWorkerId: state.activeWorkerId || undefined });
+    if (res?.isError) {
+      showToast(res.content?.[0]?.text || '重置失败');
+    } else if (res?.structuredContent?.state) {
+      stateGeneration += 1;
+      state = res.structuredContent.state;
+      showToast('已重置 Token 用量统计');
+      render();
+    }
+  });
+}
+
+function bindMainTopEvents() {
+  const slot = document.getElementById('slot-main-top');
+  if (!slot) return;
 
   document.getElementById('toggle-timeline-btn')?.addEventListener('click', () => {
     const w = activeWorker();
@@ -2191,7 +2551,7 @@ function bindEvents() {
     renameDraft = w.title;
     render();
     const input = document.getElementById('rename-input') as HTMLInputElement | null;
-    input?.focus();
+    input?.focus({ preventScroll: true });
     input?.select();
   });
 
@@ -2212,49 +2572,7 @@ function bindEvents() {
     }
   });
 
-  document.getElementById('model-select')?.addEventListener('change', (e) => {
-    selectedModel = (e.target as HTMLSelectElement).value;
-    const efforts = getEffortsForModel(selectedModel);
-    if (!efforts.some((x) => x.effort === selectedEffort)) {
-      selectedEffort = efforts[0]?.effort || 'high';
-    }
-    callServer('app_save_prefs', { defaultModel: selectedModel, defaultEffort: selectedEffort }).catch(() => {});
-    render();
-  });
-
-  document.getElementById('effort-select')?.addEventListener('change', (e) => {
-    selectedEffort = (e.target as HTMLSelectElement).value;
-    callServer('app_save_prefs', { defaultEffort: selectedEffort }).catch(() => {});
-    render();
-  });
-
-  document.getElementById('cwd-input')?.addEventListener('change', (e) => {
-    selectedCwd = (e.target as HTMLInputElement).value.trim();
-    if (selectedCwd) {
-      callServer('app_save_prefs', { defaultCwd: selectedCwd }).catch(() => {});
-    }
-    render();
-  });
-
-  document.getElementById('worktree-check')?.addEventListener('change', (e) => {
-    selectedWorktree = (e.target as HTMLInputElement).checked;
-    render();
-  });
-
-  const stopActiveWorker = async () => {
-    const w = activeWorker();
-    if (!w) return;
-    const res = await callServer('app_stop_worker', { workerId: w.id });
-    if (res?.structuredContent?.state) {
-      stateGeneration += 1;
-      state = res.structuredContent.state;
-      detectWorkerTransitions(state.workers);
-      ensureTimers();
-      render();
-    }
-  };
   document.getElementById('stop-worker-btn')?.addEventListener('click', stopActiveWorker);
-  document.getElementById('composer-stop-btn')?.addEventListener('click', stopActiveWorker);
 
   document.getElementById('toggle-diff-btn')?.addEventListener('click', async () => {
     const w = activeWorker();
@@ -2304,7 +2622,17 @@ function bindEvents() {
     const w = activeWorker();
     if (!w) return;
     cancelPendingAutoHandoff(w.id);
-    autoHandedOffTurns.add(`${w.id}:${workerTurnKey(w)}`);
+    const tKey = workerTurnKey(w);
+    autoHandedOffTurns.add(`${w.id}:${tKey}`);
+    callServer('app_claim_handoff', {
+      workerId: w.id,
+      turnKey: tKey,
+      panelId: panelInstanceId,
+      workerCwd: w.cwd || '',
+      visible: isPanelVisible(),
+      lastActiveAt: panelLastActiveAt,
+      force: true,
+    }).catch(() => {});
     const ok = await handleHandoffToGemini(w);
     if (ok) {
       const notice = unreadCompletedWorkers.get(w.id);
@@ -2329,77 +2657,92 @@ function bindEvents() {
     }
   });
 
-  document.querySelectorAll('[data-open-lightbox]').forEach((el) => {
+  bindArtifactActionButtons(slot);
+}
+
+function bindChatEvents() {
+  const slot = document.getElementById('slot-chat-list');
+  if (!slot) return;
+
+  slot.querySelectorAll('[data-toggle-msg]').forEach((el) => {
     el.addEventListener('click', () => {
-      const path = (el as HTMLElement).dataset.openLightbox;
-      const w = activeWorker();
-      const found = w?.artifacts?.find((a) => a.path === path) || null;
-      if (found) openLightbox(found, el as HTMLElement);
+      const key = (el as HTMLElement).dataset.toggleMsg;
+      if (!key) return;
+      if (expandedMsgIds.has(key)) expandedMsgIds.delete(key);
+      else expandedMsgIds.add(key);
+      render();
     });
   });
 
-  document.querySelectorAll('[data-retry-artifact]').forEach((el) => {
-    el.addEventListener('click', () => {
-      const path = (el as HTMLElement).dataset.retryArtifact;
-      const w = activeWorker();
-      const found = w?.artifacts?.find((a) => a.path === path);
-      if (found && w) {
-        artifactFailedSet.delete(artifactCacheKey(found));
-        ensureImagePreviews([found], w.id);
-        render();
-      }
-    });
-  });
-
-  document.getElementById('close-lightbox-btn')?.addEventListener('click', closeLightbox);
-  document.getElementById('lightbox-backdrop')?.addEventListener('click', (e) => {
-    if ((e.target as HTMLElement).id === 'lightbox-backdrop' || (e.target as HTMLElement).classList.contains('lightbox-stage')) {
-      closeLightbox();
-    }
-  });
-
-  document.querySelectorAll('[data-save-artifact]').forEach((el) => {
-    el.addEventListener('click', async (e) => {
-      e.stopPropagation();
-      const path = (el as HTMLElement).dataset.saveArtifact;
-      const w = activeWorker();
-      if (!path) return;
-      const res = await callServer('app_copy_artifact', { path, workerId: w?.id });
-      if (res?.isError) {
-        showToast(res.content?.[0]?.text || '保存失败');
-      } else {
-        if (res?.structuredContent?.state) {
-          stateGeneration += 1;
-          state = res.structuredContent.state;
-        }
-        const rel = res?.structuredContent?.relPath || '项目目录';
-        showToast(`已保存到 ${rel}`);
-      }
-    });
-  });
-
-  document.querySelectorAll('[data-open-native]').forEach((el) => {
-    el.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const path = (el as HTMLElement).dataset.openNative;
-      if (path) openNativeFile(path);
-    });
-  });
-
-  document.querySelectorAll('[data-copy-path]').forEach((el) => {
-    el.addEventListener('click', (e) => {
-      e.stopPropagation();
-      const path = (el as HTMLElement).dataset.copyPath;
-      if (path) copyText(path, '已复制产物路径');
-    });
-  });
-
-  document.querySelectorAll('[data-copy-code]').forEach((el) => {
+  slot.querySelectorAll('[data-copy-code]').forEach((el) => {
     el.addEventListener('click', () => {
       const encoded = (el as HTMLElement).dataset.copyCode || '';
       copyText(decodeURIComponent(encoded), '已复制代码');
     });
   });
+}
+
+function bindComposerEvents() {
+  const toggleConfig = () => {
+    showConfigDrawer = !showConfigDrawer;
+    render();
+  };
+  document.getElementById('toggle-config-btn')?.addEventListener('click', toggleConfig);
+  document.getElementById('toggle-config-cwd-btn')?.addEventListener('click', toggleConfig);
+
+  document.getElementById('toggle-auto-handoff-btn')?.addEventListener('click', () => {
+    const order: AutoHandoffMode[] = ['cwd', 'all', 'sidebar', 'off'];
+    const nextMode = order[(order.indexOf(autoHandoffMode) + 1) % order.length];
+    autoHandoffMode = nextMode;
+    if (nextMode === 'off') {
+      for (const workerId of Array.from(pendingAutoHandoffTimers.keys())) {
+        cancelPendingAutoHandoff(workerId);
+      }
+    }
+    callServer('app_save_prefs', { autoHandoff: nextMode }).catch(() => {});
+    const projName = shortPathName(effectiveProjectCwd());
+    showToast(
+      nextMode === 'cwd'
+        ? `已开启：仅自动接管当前项目 (${projName}) 的任务`
+        : nextMode === 'all'
+        ? '已切换：所有项目任务完成后都自动通知 Gemini'
+        : nextMode === 'sidebar'
+        ? `已切换：仅当前项目 (${projName}) 侧边栏发起的任务自动通知`
+        : '已关闭自动通知，仅手动点击「交给 Gemini」'
+    );
+    render();
+  });
+
+  document.getElementById('model-select')?.addEventListener('change', (e) => {
+    selectedModel = (e.target as HTMLSelectElement).value;
+    const efforts = getEffortsForModel(selectedModel);
+    if (!efforts.some((x) => x.effort === selectedEffort)) {
+      selectedEffort = efforts[0]?.effort || 'high';
+    }
+    callServer('app_save_prefs', { defaultModel: selectedModel, defaultEffort: selectedEffort }).catch(() => {});
+    render();
+  });
+
+  document.getElementById('effort-select')?.addEventListener('change', (e) => {
+    selectedEffort = (e.target as HTMLSelectElement).value;
+    callServer('app_save_prefs', { defaultEffort: selectedEffort }).catch(() => {});
+    render();
+  });
+
+  document.getElementById('cwd-input')?.addEventListener('change', (e) => {
+    selectedCwd = (e.target as HTMLInputElement).value.trim();
+    if (selectedCwd) {
+      callServer('app_save_prefs', { defaultCwd: selectedCwd }).catch(() => {});
+    }
+    render();
+  });
+
+  document.getElementById('worktree-check')?.addEventListener('change', (e) => {
+    selectedWorktree = (e.target as HTMLInputElement).checked;
+    render();
+  });
+
+  document.getElementById('composer-stop-btn')?.addEventListener('click', stopActiveWorker);
 
   document.getElementById('title-input')?.addEventListener('input', (e) => {
     draftNewTitle = (e.target as HTMLInputElement).value;
@@ -2419,6 +2762,20 @@ function bindEvents() {
       handleSubmitPrompt();
     }
   });
+}
+
+function bindLightboxEvents() {
+  const slot = document.getElementById('slot-lightbox');
+  if (!slot) return;
+
+  document.getElementById('close-lightbox-btn')?.addEventListener('click', closeLightbox);
+  document.getElementById('lightbox-backdrop')?.addEventListener('click', (e) => {
+    if ((e.target as HTMLElement).id === 'lightbox-backdrop' || (e.target as HTMLElement).classList.contains('lightbox-stage')) {
+      closeLightbox();
+    }
+  });
+
+  bindArtifactActionButtons(slot);
 }
 
 function applyContextTheme(ctx: any) {
@@ -2443,6 +2800,7 @@ function applyContextTheme(ctx: any) {
 
 window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
+    hideTooltip();
     if (lightboxArtifact) {
       e.preventDefault();
       closeLightbox();

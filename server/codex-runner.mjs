@@ -45,6 +45,8 @@ export const DATA_DIR = resolveDefaultDataDir();
 export const WORKERS_DIR = join(DATA_DIR, 'workers');
 export const JOBS_DIR = join(DATA_DIR, 'jobs');
 export const THUMBS_DIR = join(DATA_DIR, 'thumbs');
+export const HANDOFFS_DIR = join(DATA_DIR, 'handoffs');
+export const PANELS_DIR = join(DATA_DIR, 'panels');
 export const PREFS_FILE = join(DATA_DIR, 'prefs.json');
 export const USAGE_STATS_FILE = join(DATA_DIR, 'usage-stats.json');
 export const DEFAULT_RETENTION_MAX_FINISHED = 20;
@@ -78,7 +80,7 @@ function tightenMode(targetPath, mode) {
 }
 
 function ensureDirs() {
-  for (const dir of [DATA_DIR, WORKERS_DIR, JOBS_DIR, THUMBS_DIR]) {
+  for (const dir of [DATA_DIR, WORKERS_DIR, JOBS_DIR, THUMBS_DIR, HANDOFFS_DIR, PANELS_DIR]) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     tightenMode(dir, 0o700);
   }
@@ -2065,4 +2067,220 @@ export function runCodexTurn(options) {
   const spec = prepareCodexJob(options);
   const done = executeCodexJob(spec, { recordDaemonPid: false });
   return { worker: getWorker(spec.id), done };
+}
+
+function normalizeDirForMatch(p) {
+  const raw = String(p || '').trim();
+  if (!raw) return '';
+  return raw.length > 1 ? raw.replace(/\/+$/, '') : raw;
+}
+
+function isSameProjectPath(a, b) {
+  const pa = normalizeDirForMatch(a);
+  const pb = normalizeDirForMatch(b);
+  if (!pa || !pb) return false;
+  return pa === pb || pa.startsWith(`${pb}/`) || pb.startsWith(`${pa}/`);
+}
+
+function sanitizePanelId(panelId) {
+  const raw = String(panelId || '').trim();
+  if (!raw || !/^[a-zA-Z0-9_-]{4,80}$/.test(raw)) return '';
+  return raw;
+}
+
+function handoffLockPath(workerId, turnKey) {
+  const hash = createHash('sha256')
+    .update(`${String(workerId || '')}:${String(turnKey || '')}`)
+    .digest('hex')
+    .slice(0, 32);
+  return join(HANDOFFS_DIR, `${hash}.lock`);
+}
+
+/**
+ * 记录当前侧边栏/辅助栏面板实例的在线心跳与最近活跃时间，
+ * 用于多对话同开时决定由哪一个面板实例接管自动通知。
+ */
+export function touchPanelPresence({
+  panelId,
+  cwd = '',
+  visible = false,
+  lastActiveAt = 0,
+  canMessageHost = false,
+} = {}) {
+  const safeId = sanitizePanelId(panelId);
+  if (!safeId) return;
+  ensureDirs();
+  const now = Date.now();
+  const payload = {
+    panelId: safeId,
+    cwd: normalizeDirForMatch(cwd),
+    visible: Boolean(visible),
+    lastActiveAt: Number(lastActiveAt) || now,
+    canMessageHost: Boolean(canMessageHost),
+    heartbeatAt: now,
+  };
+  const target = join(PANELS_DIR, `${safeId}.json`);
+  const tmp = `${target}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmp, target);
+  } catch {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function listRecentHostPanels(maxAgeMs = 15000) {
+  ensureDirs();
+  const now = Date.now();
+  const result = [];
+  let files = [];
+  try {
+    files = readdirSync(PANELS_DIR).filter((f) => f.endsWith('.json'));
+  } catch {
+    return result;
+  }
+  for (const file of files) {
+    const full = join(PANELS_DIR, file);
+    try {
+      const parsed = JSON.parse(readFileSync(full, 'utf8'));
+      const age = now - Number(parsed?.heartbeatAt || 0);
+      if (age > 60000) {
+        try {
+          unlinkSync(full);
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      if (age <= maxAgeMs && parsed?.panelId && parsed?.canMessageHost) {
+        result.push(parsed);
+      }
+    } catch {
+      // ignore corrupted file
+    }
+  }
+  return result;
+}
+
+function pruneOldHandoffLocks(maxAgeMs = 7 * 86400_000) {
+  try {
+    const now = Date.now();
+    for (const file of readdirSync(HANDOFFS_DIR)) {
+      if (!file.endsWith('.lock')) continue;
+      const full = join(HANDOFFS_DIR, file);
+      try {
+        const st = statSync(full);
+        if (now - st.mtimeMs > maxAgeMs) {
+          unlinkSync(full);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * 跨面板实例原子认领自动通知权限：
+ * - OS 级 O_CREAT | O_EXCL 锁文件确保同一 (workerId, turnKey) 全系统最多只会被自动发回 1 个对话。
+ * - 若有更新/可见的同项目面板在线，则让位给更新的对话，避免发回旧对话。
+ */
+export function claimAutoHandoff({
+  workerId,
+  turnKey,
+  panelId = '',
+  workerCwd = '',
+  visible = false,
+  lastActiveAt = 0,
+  force = false,
+} = {}) {
+  if (!workerId || !turnKey) {
+    return { claimed: false, reason: 'invalid_params' };
+  }
+  ensureDirs();
+  const lockFile = handoffLockPath(workerId, turnKey);
+  const safePanelId = sanitizePanelId(panelId) || `anon_${process.pid}`;
+  const now = Date.now();
+  const myActiveAt = Number(lastActiveAt) || now;
+
+  if (force) {
+    try {
+      writeFileSync(
+        lockFile,
+        JSON.stringify({ workerId, turnKey, panelId: safePanelId, manual: true, claimedAt: now }),
+        { encoding: 'utf8', mode: 0o600 }
+      );
+    } catch {
+      // ignore
+    }
+    return { claimed: true, reason: 'manual' };
+  }
+
+  if (existsSync(lockFile)) {
+    return { claimed: false, reason: 'already_claimed' };
+  }
+
+  const peers = listRecentHostPanels(15000).filter(
+    (p) => p.panelId !== safePanelId && (!workerCwd || !p.cwd || isSameProjectPath(workerCwd, p.cwd))
+  );
+
+  for (const peer of peers) {
+    // 若当前面板不可见而有可见的同项目面板，让位给可见面板
+    if (!visible && peer.visible) {
+      return { claimed: false, reason: 'deferred_to_visible_panel' };
+    }
+    // 同可见性状态下，若对方最近活跃时间明显更新（说明对方是更新/承接任务的对话），让位
+    if (Boolean(peer.visible) === Boolean(visible) && Number(peer.lastActiveAt || 0) > myActiveAt + 400) {
+      return { claimed: false, reason: 'deferred_to_newer_panel' };
+    }
+  }
+
+  let fd = null;
+  try {
+    fd = openSync(lockFile, 'wx', 0o600);
+    writeFileSync(
+      fd,
+      JSON.stringify({ workerId, turnKey, panelId: safePanelId, claimedAt: now }),
+      { encoding: 'utf8' }
+    );
+    closeSync(fd);
+    fd = null;
+    pruneOldHandoffLocks();
+    return { claimed: true, reason: 'claimed' };
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+    if (err?.code === 'EEXIST') {
+      return { claimed: false, reason: 'already_claimed' };
+    }
+    return { claimed: false, reason: err?.message || 'lock_error' };
+  }
+}
+
+export function releaseAutoHandoff({ workerId, turnKey, panelId = '' } = {}) {
+  if (!workerId || !turnKey) return { released: false };
+  ensureDirs();
+  const lockFile = handoffLockPath(workerId, turnKey);
+  if (!existsSync(lockFile)) return { released: false };
+  try {
+    const data = JSON.parse(readFileSync(lockFile, 'utf8'));
+    if (panelId && data?.panelId && data.panelId !== sanitizePanelId(panelId)) {
+      return { released: false };
+    }
+    unlinkSync(lockFile);
+    return { released: true };
+  } catch {
+    return { released: false };
+  }
 }

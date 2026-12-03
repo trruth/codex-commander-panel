@@ -545,10 +545,23 @@ html, body, #app {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 12px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+
+.main-slot-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.main-slot-stack:empty,
+.chat-list:empty,
+.slot-empty-hide:empty {
+  display: none;
 }
 
 .empty-state {
@@ -1579,4 +1592,46 @@ html, body, #app {
   object-fit: contain;
   border-radius: 10px;
   box-shadow: var(--shadow-lg);
+}
+
+/* Floating hover tooltip for icon buttons & controls */
+.codex-tooltip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 2000;
+  max-width: min(260px, calc(100vw - 16px));
+  padding: 5px 8px;
+  border-radius: var(--radius-xs);
+  background: var(--bg-elevated);
+  color: var(--text-main);
+  border: 1px solid var(--border-line);
+  box-shadow: var(--shadow-md);
+  font-size: 11px;
+  line-height: 1.45;
+  font-weight: 400;
+  white-space: normal;
+  word-break: break-word;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(3px);
+  transition: opacity 0.14s ease, transform 0.14s ease;
+}
+
+.codex-tooltip.visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+[data-theme="dark"] .codex-tooltip,
+:root:not([data-theme="light"]) .codex-tooltip {
+  background: #1e2536;
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #f8fafc;
+}
+
+[data-theme="light"] .codex-tooltip {
+  background: #0f172a;
+  border-color: rgba(15, 23, 42, 0.16);
+  color: #f8fafc;
 }

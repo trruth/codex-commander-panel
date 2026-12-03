@@ -5,6 +5,15 @@ All notable changes to **Codex Commander Panel** will be documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-03
+
+### Fixed
+- **Conversation scrolling during execution**: Keeps the scroll container and unchanged messages mounted during polling by updating individual regions. Preserves the scroll position while readers browse older messages.
+- **Duplicate automatic handoffs across panels**: Uses atomic server-side claims to allow one automatic report per worker turn. Panel heartbeats prioritize visible or recently active conversations for the workspace.
+
+### Added
+- **Hover tooltips**: Shows Chinese descriptions for icons and action buttons after about 180 ms, with tooltips positioned inside the viewport.
+
 ## [1.1.0] - 2026-12-03
 
 ### Added
