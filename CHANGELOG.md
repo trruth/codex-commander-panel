@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.1.0] - 2026-12-03
 
 ### Added
-- **Auto-Handoff to Gemini (`autoHandoff`)**: Automatically notifies the Antigravity main conversation via `app.sendMessage` when a Codex worker transitions from `running` to `done` or `error`, with per-turn deduplication and a persistent mode toggle (`all` / `sidebar` / `off`).
+- **Auto-Handoff to Gemini (`autoHandoff`)**: Automatically notifies the Antigravity main conversation via `app.sendMessage` when a Codex worker transitions from `running` to `done` or `error`, with per-turn deduplication and a persistent mode toggle (`cwd` default for current workspace only / `all` / `sidebar` / `off`).
 - **Live Progress & Unread Completion Indicators**: Animated top progress bar, running worker pill, per-tab spinners with live elapsed timers, unread completion badges (`✓` / `!`), live execution activity card, and completion banners.
 - **Structured Report Card & One-Click Fix**: Visualizes `--structured` JSON handoff reports (`summary`, `commandsRun`, clickable `modifiedFiles`, `blockers`) and offers a one-click fix action when checks fail.
 - **Execution Timeline & Collapsible Long Prompts**: Collapses lengthy Gemini dispatch prompts by default with expand/collapse controls and adds an expandable step-by-step execution timeline.

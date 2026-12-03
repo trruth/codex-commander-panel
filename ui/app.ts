@@ -5,7 +5,7 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 
-type AutoHandoffMode = 'all' | 'sidebar' | 'off';
+type AutoHandoffMode = 'cwd' | 'all' | 'sidebar' | 'off';
 
 interface EffortOption {
   effort: string;
@@ -152,7 +152,7 @@ let state: PanelState = {
     defaultModel: 'gpt-6.2-sol',
     defaultEffort: 'high',
     defaultCwd: '',
-    autoHandoff: 'all',
+    autoHandoff: 'cwd',
     workspaces: [],
     models: [],
   },
@@ -207,7 +207,7 @@ let lightboxReturnFocusPath: string | null = null;
 let lightboxReturnFocusId: string | null = null;
 let toastText = '';
 let toastTimer: number | null = null;
-let autoHandoffMode: AutoHandoffMode = 'all';
+let autoHandoffMode: AutoHandoffMode = 'cwd';
 let hasInitialWorkerSnapshot = false;
 
 const expandedMsgIds = new Set<string>();
@@ -481,22 +481,45 @@ function workerTurnKey(w: Worker): string {
   return String(w.turnId || w.turnStartedAt || w.updatedAt || '');
 }
 
+function normalizeDirPath(p?: string): string {
+  const raw = String(p || '').trim();
+  if (!raw) return '';
+  return raw.length > 1 ? raw.replace(/\/+$/, '') : raw;
+}
+
+function effectiveProjectCwd(): string {
+  return normalizeDirPath(pinnedCwd || selectedCwd || state.meta.defaultCwd);
+}
+
+function isSameProjectCwd(workerCwd?: string, targetCwd?: string): boolean {
+  const wPath = normalizeDirPath(workerCwd);
+  const tPath = normalizeDirPath(targetCwd);
+  if (!wPath || !tPath) return false;
+  return wPath === tPath || wPath.startsWith(`${tPath}/`) || tPath.startsWith(`${wPath}/`);
+}
+
 function syncAutoHandoffFromMeta(meta?: CodexMeta | null) {
   const mode = meta?.autoHandoff;
-  if (mode === 'all' || mode === 'sidebar' || mode === 'off') {
+  if (mode === 'cwd' || mode === 'all' || mode === 'sidebar' || mode === 'off') {
     autoHandoffMode = mode;
   }
 }
 
 function autoHandoffLabel(mode: AutoHandoffMode): string {
-  if (mode === 'all') return '自动接管: 全';
-  if (mode === 'sidebar') return '自动接管: 面板';
+  if (mode === 'cwd') return '自动接管: 当前项目';
+  if (mode === 'all') return '自动接管: 全部';
+  if (mode === 'sidebar') return '自动接管: 仅面板';
   return '自动接管: 关';
 }
 
 function shouldAutoHandoff(w: Worker): boolean {
   if (!canMessageHost || autoHandoffMode === 'off') return false;
-  if (autoHandoffMode === 'sidebar') return w.source === 'sidebar';
+  if (autoHandoffMode === 'cwd') {
+    return isSameProjectCwd(w.cwd, effectiveProjectCwd());
+  }
+  if (autoHandoffMode === 'sidebar') {
+    return w.source === 'sidebar' && isSameProjectCwd(w.cwd, effectiveProjectCwd());
+  }
   return true;
 }
 
@@ -1840,7 +1863,15 @@ function render() {
                 type="button"
                 class="meta-pill ${autoHandoffMode === 'off' ? 'auto-off' : 'auto-on'}"
                 id="toggle-auto-handoff-btn"
-                title="点击切换任务完成后是否自动通知 Gemini 主对话接管（全部 / 仅面板 / 关）"
+                title="${esc(
+                  autoHandoffMode === 'cwd'
+                    ? `仅自动接管当前项目 (${shortPathName(effectiveProjectCwd())}) 的完成任务，避免跨对话串通知；点击切换模式`
+                    : autoHandoffMode === 'sidebar'
+                    ? `仅自动接管当前项目 (${shortPathName(effectiveProjectCwd())}) 在侧边栏发起的任务；点击切换模式`
+                    : autoHandoffMode === 'all'
+                    ? '所有项目的 Codex 任务完成后都会自动通知当前主对话；点击切换模式'
+                    : '已关闭自动接管，仅手动点击「交给 Gemini」；点击开启'
+                )}"
               >
                 ${ICONS.zap} ${esc(autoHandoffLabel(autoHandoffMode))}
               </button>
@@ -1996,7 +2027,7 @@ function bindEvents() {
   document.getElementById('toggle-config-cwd-btn')?.addEventListener('click', toggleConfig);
 
   document.getElementById('toggle-auto-handoff-btn')?.addEventListener('click', () => {
-    const order: AutoHandoffMode[] = ['all', 'sidebar', 'off'];
+    const order: AutoHandoffMode[] = ['cwd', 'all', 'sidebar', 'off'];
     const nextMode = order[(order.indexOf(autoHandoffMode) + 1) % order.length];
     autoHandoffMode = nextMode;
     if (nextMode === 'off') {
@@ -2005,11 +2036,14 @@ function bindEvents() {
       }
     }
     callServer('app_save_prefs', { autoHandoff: nextMode }).catch(() => {});
+    const projName = shortPathName(effectiveProjectCwd());
     showToast(
-      nextMode === 'all'
-        ? '已开启：所有 Codex 任务完成后自动通知 Gemini 接管'
+      nextMode === 'cwd'
+        ? `已开启：仅自动接管当前项目 (${projName}) 的任务`
+        : nextMode === 'all'
+        ? '已切换：所有项目任务完成后都自动通知 Gemini'
         : nextMode === 'sidebar'
-        ? '已切换：仅侧边栏任务完成后自动通知 Gemini'
+        ? `已切换：仅当前项目 (${projName}) 侧边栏发起的任务自动通知`
         : '已关闭自动通知，仅手动点击「交给 Gemini」'
     );
     render();

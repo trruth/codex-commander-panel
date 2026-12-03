@@ -1331,9 +1331,12 @@ export function getCodexMeta({ workers = null, forceLoginCheck = false } = {}) {
 
   const loginProbe = readCachedLoginStatus(forceLoginCheck);
   const autoHandoff =
-    prefs.autoHandoff === 'off' || prefs.autoHandoff === 'sidebar' || prefs.autoHandoff === 'all'
+    prefs.autoHandoff === 'off' ||
+    prefs.autoHandoff === 'sidebar' ||
+    prefs.autoHandoff === 'all' ||
+    prefs.autoHandoff === 'cwd'
       ? prefs.autoHandoff
-      : 'all';
+      : 'cwd';
 
   return {
     codexBin: resolveCodexBin(),

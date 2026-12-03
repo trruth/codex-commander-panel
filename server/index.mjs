@@ -318,7 +318,7 @@ const TOOLS = [
         defaultModel: { type: 'string' },
         defaultEffort: { type: 'string' },
         defaultCwd: { type: 'string' },
-        autoHandoff: { type: 'string', enum: ['all', 'sidebar', 'off'] },
+        autoHandoff: { type: 'string', enum: ['cwd', 'all', 'sidebar', 'off'] },
       },
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -512,7 +512,12 @@ function handleToolCall(name, rawArgs = {}) {
       if (args.defaultModel) patch.defaultModel = String(args.defaultModel);
       if (args.defaultEffort) patch.defaultEffort = String(args.defaultEffort);
       if (args.defaultCwd) patch.defaultCwd = String(args.defaultCwd);
-      if (args.autoHandoff === 'all' || args.autoHandoff === 'sidebar' || args.autoHandoff === 'off') {
+      if (
+        args.autoHandoff === 'cwd' ||
+        args.autoHandoff === 'all' ||
+        args.autoHandoff === 'sidebar' ||
+        args.autoHandoff === 'off'
+      ) {
         patch.autoHandoff = args.autoHandoff;
       }
       const prefs = savePrefs(patch);
