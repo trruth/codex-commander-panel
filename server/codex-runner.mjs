@@ -1330,6 +1330,10 @@ export function getCodexMeta({ workers = null, forceLoginCheck = false } = {}) {
   if (existsSync(DEFAULT_SCRATCH_DIR)) workspaceSet.add(DEFAULT_SCRATCH_DIR);
 
   const loginProbe = readCachedLoginStatus(forceLoginCheck);
+  const autoHandoff =
+    prefs.autoHandoff === 'off' || prefs.autoHandoff === 'sidebar' || prefs.autoHandoff === 'all'
+      ? prefs.autoHandoff
+      : 'all';
 
   return {
     codexBin: resolveCodexBin(),
@@ -1338,6 +1342,7 @@ export function getCodexMeta({ workers = null, forceLoginCheck = false } = {}) {
     defaultModel,
     defaultEffort,
     defaultCwd: [...workspaceSet][0] || homedir(),
+    autoHandoff,
     workspaces: [...workspaceSet],
     models,
   };

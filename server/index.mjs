@@ -311,13 +311,14 @@ const TOOLS = [
   {
     name: 'app_save_prefs',
     title: 'Save Sidebar Preferences',
-    description: 'App-only tool: persist user-selected default model, effort, and cwd from the sidebar.',
+    description: 'App-only tool: persist user-selected default model, effort, cwd, and auto-handoff mode from the sidebar.',
     inputSchema: {
       type: 'object',
       properties: {
         defaultModel: { type: 'string' },
         defaultEffort: { type: 'string' },
         defaultCwd: { type: 'string' },
+        autoHandoff: { type: 'string', enum: ['all', 'sidebar', 'off'] },
       },
     },
     _meta: { ui: { visibility: ['app'] } },
@@ -511,6 +512,9 @@ function handleToolCall(name, rawArgs = {}) {
       if (args.defaultModel) patch.defaultModel = String(args.defaultModel);
       if (args.defaultEffort) patch.defaultEffort = String(args.defaultEffort);
       if (args.defaultCwd) patch.defaultCwd = String(args.defaultCwd);
+      if (args.autoHandoff === 'all' || args.autoHandoff === 'sidebar' || args.autoHandoff === 'off') {
+        patch.autoHandoff = args.autoHandoff;
+      }
       const prefs = savePrefs(patch);
       return toolOk('ok', { prefs, state: buildFullState(null) });
     }
@@ -575,7 +579,7 @@ function handleMessage(msg) {
         },
         serverInfo: {
           name: 'codex-panel',
-          version: '1.0.0',
+          version: '1.1.0',
         },
       },
     };

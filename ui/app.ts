@@ -5,6 +5,8 @@ import {
 } from '@modelcontextprotocol/ext-apps';
 import { z } from 'zod';
 
+type AutoHandoffMode = 'all' | 'sidebar' | 'off';
+
 interface EffortOption {
   effort: string;
   description: string;
@@ -24,6 +26,7 @@ interface CodexMeta {
   defaultModel: string;
   defaultEffort: string;
   defaultCwd: string;
+  autoHandoff?: AutoHandoffMode;
   workspaces: string[];
   models: ModelInfo[];
 }
@@ -91,6 +94,7 @@ interface Worker {
   sandbox: string;
   useWorktree: boolean;
   threadId: string | null;
+  turnId?: string;
   status: 'running' | 'done' | 'error' | 'stopped';
   turnStartedAt?: string;
   messages: ChatMessage[];
@@ -120,7 +124,27 @@ interface PanelState {
   logTail?: string;
 }
 
-const app = new App({ name: 'Codex Commander', version: '1.0.0' }, {});
+const ICONS = {
+  chart: '<svg class="icon" viewBox="0 0 24 24"><path d="M3 3v18h18"/><path d="M7 15l4-4 3 3 5-6"/></svg>',
+  shield: '<svg class="icon" viewBox="0 0 24 24"><path d="M12 3l7 3v5c0 5-3.5 8.5-7 10-3.5-1.5-7-5-7-10V6l7-3z"/><path d="M9.5 12l1.8 1.8L15 10"/></svg>',
+  refresh: '<svg class="icon" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
+  trash: '<svg class="icon" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>',
+  plus: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
+  edit: '<svg class="icon" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  diff: '<svg class="icon" viewBox="0 0 24 24"><path d="M12 3v18"/><path d="M5 8h4M7 6v4"/><path d="M15 16h4"/><rect x="3" y="3" width="18" height="18" rx="2"/></svg>',
+  terminal: '<svg class="icon" viewBox="0 0 24 24"><path d="M4 17l6-5-6-5"/><path d="M12 19h8"/></svg>',
+  folder: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
+  sliders: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M2 14h4M10 8h4M18 16h4"/></svg>',
+  zap: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></svg>',
+  send: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/></svg>',
+  stop: '<svg class="icon sm" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/></svg>',
+  chevronRight: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>',
+  chevronDown: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>',
+  sparkles: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>',
+  wrench: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
+};
+
+const app = new App({ name: 'Codex Commander', version: '1.1.0' }, {});
 
 let state: PanelState = {
   meta: {
@@ -128,6 +152,7 @@ let state: PanelState = {
     defaultModel: 'gpt-6.2-sol',
     defaultEffort: 'high',
     defaultCwd: '',
+    autoHandoff: 'all',
     workspaces: [],
     models: [],
   },
@@ -140,6 +165,8 @@ let showConfigDrawer = false;
 let showUsageDrawer = false;
 let confirmResetUsage = false;
 let confirmResetTimer: number | null = null;
+let confirmDeleteWorkerId: string | null = null;
+let confirmDeleteTimer: number | null = null;
 let selectedModel = '';
 let selectedEffort = '';
 let selectedCwd = '';
@@ -180,6 +207,26 @@ let lightboxReturnFocusPath: string | null = null;
 let lightboxReturnFocusId: string | null = null;
 let toastText = '';
 let toastTimer: number | null = null;
+let autoHandoffMode: AutoHandoffMode = 'all';
+let hasInitialWorkerSnapshot = false;
+
+const expandedMsgIds = new Set<string>();
+const expandedTimelineWorkerIds = new Set<string>();
+const previousWorkerStates = new Map<string, { status: Worker['status']; turnKey: string }>();
+const unreadCompletedWorkers = new Map<
+  string,
+  {
+    status: 'done' | 'error';
+    finishedAt: number;
+    durationText: string;
+    turnKey: string;
+    tabUnread: boolean;
+    bannerDismissed: boolean;
+    autoNotified: boolean;
+  }
+>();
+const autoHandedOffTurns = new Set<string>();
+const pendingAutoHandoffTimers = new Map<string, number>();
 
 const LIGHTBOX_FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -224,14 +271,13 @@ function closeLightbox() {
   target?.focus?.();
 }
 
-// 客户端内存缓存已加载的图片缩略图 dataUri（按 path:mtimeMs 建键），使用单一有界队列避免触发 4 并发上限
+// 图片缩略图内存缓存 + 有界加载队列
 const artifactPreviewCache = new Map<string, string>();
 const artifactLoadingSet = new Set<string>();
 const artifactFailedSet = new Set<string>();
 const previewQueue: Array<{ item: ArtifactItem; workerId: string }> = [];
 const MAX_PREVIEW_IN_FLIGHT = 2;
 
-// 按会话维度隔离草稿，避免跨会话串文本及发送成功后残留在输入框
 const draftPrompts = new Map<string, string>();
 let draftNewTitle = '';
 
@@ -261,7 +307,7 @@ function showToast(msg: string) {
   toastTimer = window.setTimeout(() => {
     toastText = '';
     render();
-  }, 2000);
+  }, 2400);
 }
 
 function renderInlineMd(text: string): string {
@@ -271,9 +317,23 @@ function renderInlineMd(text: string): string {
     return `\u0000CODE${idx}\u0000`;
   });
   return withPlaceholders
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>')
     .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
     .replace(/\*([^*\n]+)\*/g, '<em>$1</em>')
     .replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeSpans[Number(i)] || '');
+}
+
+function isTableSeparatorLine(line: string): boolean {
+  return /^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(line.trim());
+}
+
+function splitTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map((c) => c.trim());
 }
 
 function renderMessageHtml(raw: string): string {
@@ -282,27 +342,64 @@ function renderMessageHtml(raw: string): string {
   for (let i = 0; i < parts.length; i += 3) {
     const block = parts[i] || '';
     const lines = block.split(/\r?\n/);
-    let inList = false;
-    for (const line of lines) {
-      const trimmed = line.trim();
+    let listType: 'ul' | 'ol' | null = null;
+    const closeList = () => {
+      if (listType) {
+        html += `</${listType}>`;
+        listType = null;
+      }
+    };
+
+    for (let li = 0; li < lines.length; li += 1) {
+      const trimmed = lines[li].trim();
       if (!trimmed) {
-        if (inList) {
-          html += '</ul>';
-          inList = false;
-        }
+        closeList();
         continue;
       }
-      if (/^[-*]\s+/.test(trimmed)) {
-        if (!inList) {
+
+      // Markdown table
+      if (trimmed.includes('|') && li + 1 < lines.length && isTableSeparatorLine(lines[li + 1])) {
+        closeList();
+        const headers = splitTableRow(trimmed);
+        li += 2;
+        const rows: string[][] = [];
+        while (li < lines.length && lines[li].trim().includes('|')) {
+          rows.push(splitTableRow(lines[li]));
+          li += 1;
+        }
+        li -= 1;
+        html += `
+          <div class="md-table-wrap">
+            <table class="md-table">
+              <thead><tr>${headers.map((h) => `<th>${renderInlineMd(h)}</th>`).join('')}</tr></thead>
+              <tbody>${rows
+                .map((r) => `<tr>${headers.map((_, idx) => `<td>${renderInlineMd(r[idx] || '')}</td>`).join('')}</tr>`)
+                .join('')}</tbody>
+            </table>
+          </div>
+        `;
+        continue;
+      }
+
+      if (/^[-*_]{3,}$/.test(trimmed)) {
+        closeList();
+        html += '<hr />';
+      } else if (/^[-*]\s+/.test(trimmed)) {
+        if (listType !== 'ul') {
+          closeList();
           html += '<ul>';
-          inList = true;
+          listType = 'ul';
         }
         html += `<li>${renderInlineMd(trimmed.replace(/^[-*]\s+/, ''))}</li>`;
-      } else {
-        if (inList) {
-          html += '</ul>';
-          inList = false;
+      } else if (/^\d+\.\s+/.test(trimmed)) {
+        if (listType !== 'ol') {
+          closeList();
+          html += '<ol>';
+          listType = 'ol';
         }
+        html += `<li>${renderInlineMd(trimmed.replace(/^\d+\.\s+/, ''))}</li>`;
+      } else {
+        closeList();
         if (/^#{1,3}\s+/.test(trimmed)) {
           html += `<h3>${renderInlineMd(trimmed.replace(/^#{1,3}\s+/, ''))}</h3>`;
         } else if (/^>\s+/.test(trimmed)) {
@@ -312,7 +409,7 @@ function renderMessageHtml(raw: string): string {
         }
       }
     }
-    if (inList) html += '</ul>';
+    closeList();
 
     if (i + 2 < parts.length) {
       const lang = esc(parts[i + 1] || 'code');
@@ -322,7 +419,7 @@ function renderMessageHtml(raw: string): string {
         <div class="code-wrap">
           <div class="code-head">
             <span>${lang}</span>
-            <button class="btn btn-xs btn-ghost" data-copy-code="${encoded}">复制</button>
+            <button type="button" class="btn btn-xs btn-ghost" data-copy-code="${encoded}">复制</button>
           </div>
           <pre>${esc(code)}</pre>
         </div>
@@ -330,6 +427,27 @@ function renderMessageHtml(raw: string): string {
     }
   }
   return html;
+}
+
+function renderHighlightedDiff(raw: string): string {
+  return String(raw || '')
+    .split(/\r?\n/)
+    .map((line) => {
+      let cls = '';
+      if (line.startsWith('diff --git ') || line.startsWith('+++ ') || line.startsWith('--- ')) {
+        cls = 'file';
+      } else if (line.startsWith('@@')) {
+        cls = 'hunk';
+      } else if (line.startsWith('+')) {
+        cls = 'add';
+      } else if (line.startsWith('-')) {
+        cls = 'del';
+      } else if (line.startsWith('index ') || line.startsWith('检查路径:') || line.startsWith('活跃 Worktrees')) {
+        cls = 'meta';
+      }
+      return `<span class="diff-line ${cls}">${esc(line || ' ')}</span>`;
+    })
+    .join('');
 }
 
 function formatTime(iso?: string): string {
@@ -349,10 +467,139 @@ function formatElapsed(iso?: string): string {
   return m > 0 ? `${m}m${String(s).padStart(2, '0')}s` : `${s}s`;
 }
 
+function formatDuration(startIso?: string, endIso?: string): string {
+  const startMs = startIso ? Date.parse(startIso) : NaN;
+  const endMs = endIso ? Date.parse(endIso) : Date.now();
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return '';
+  const sec = Math.max(0, Math.floor((endMs - startMs) / 1000));
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return m > 0 ? `${m}m${String(s).padStart(2, '0')}s` : `${s}s`;
+}
+
+function workerTurnKey(w: Worker): string {
+  return String(w.turnId || w.turnStartedAt || w.updatedAt || '');
+}
+
+function syncAutoHandoffFromMeta(meta?: CodexMeta | null) {
+  const mode = meta?.autoHandoff;
+  if (mode === 'all' || mode === 'sidebar' || mode === 'off') {
+    autoHandoffMode = mode;
+  }
+}
+
+function autoHandoffLabel(mode: AutoHandoffMode): string {
+  if (mode === 'all') return '自动接管: 全';
+  if (mode === 'sidebar') return '自动接管: 面板';
+  return '自动接管: 关';
+}
+
+function shouldAutoHandoff(w: Worker): boolean {
+  if (!canMessageHost || autoHandoffMode === 'off') return false;
+  if (autoHandoffMode === 'sidebar') return w.source === 'sidebar';
+  return true;
+}
+
+function cancelPendingAutoHandoff(workerId: string) {
+  const timerId = pendingAutoHandoffTimers.get(workerId);
+  if (timerId !== undefined) {
+    window.clearTimeout(timerId);
+    pendingAutoHandoffTimers.delete(workerId);
+  }
+}
+
+function scheduleAutoHandoff(w: Worker, turnKey: string) {
+  const dedupKey = `${w.id}:${turnKey}`;
+  if (autoHandedOffTurns.has(dedupKey) || pendingAutoHandoffTimers.has(w.id)) {
+    return;
+  }
+  const delayMs = w.source === 'sidebar' ? 350 : 2500;
+  const timerId = window.setTimeout(async () => {
+    pendingAutoHandoffTimers.delete(w.id);
+    const latest = state.workers.find((x) => x.id === w.id);
+    if (!latest || (latest.status !== 'done' && latest.status !== 'error')) return;
+    const latestKey = `${latest.id}:${workerTurnKey(latest)}`;
+    if (latestKey !== dedupKey || autoHandedOffTurns.has(dedupKey)) return;
+    if (!shouldAutoHandoff(latest)) return;
+
+    autoHandedOffTurns.add(dedupKey);
+    const ok = await handleHandoffToGemini(latest, { auto: true });
+    if (ok) {
+      const notice = unreadCompletedWorkers.get(latest.id);
+      if (notice && notice.turnKey === turnKey) {
+        notice.autoNotified = true;
+        render();
+      }
+    } else {
+      autoHandedOffTurns.delete(dedupKey);
+    }
+  }, delayMs);
+  pendingAutoHandoffTimers.set(w.id, timerId);
+}
+
+function detectWorkerTransitions(workers: Worker[]) {
+  const currentIds = new Set(workers.map((w) => w.id));
+  for (const existingId of Array.from(previousWorkerStates.keys())) {
+    if (!currentIds.has(existingId)) {
+      previousWorkerStates.delete(existingId);
+      unreadCompletedWorkers.delete(existingId);
+      cancelPendingAutoHandoff(existingId);
+    }
+  }
+
+  if (!hasInitialWorkerSnapshot) {
+    for (const w of workers) {
+      previousWorkerStates.set(w.id, { status: w.status, turnKey: workerTurnKey(w) });
+    }
+    hasInitialWorkerSnapshot = true;
+    return;
+  }
+
+  for (const w of workers) {
+    const turnKey = workerTurnKey(w);
+    const prev = previousWorkerStates.get(w.id);
+
+    if (w.status === 'running') {
+      unreadCompletedWorkers.delete(w.id);
+      cancelPendingAutoHandoff(w.id);
+    } else if (prev?.status === 'running' && (w.status === 'done' || w.status === 'error')) {
+      const durationText = formatDuration(w.turnStartedAt, w.updatedAt);
+      const isCurrentlyViewed = !composingNew && state.activeWorkerId === w.id;
+      unreadCompletedWorkers.set(w.id, {
+        status: w.status,
+        finishedAt: Date.now(),
+        durationText,
+        turnKey,
+        tabUnread: !isCurrentlyViewed,
+        bannerDismissed: false,
+        autoNotified: false,
+      });
+      const shortTitle = w.title.length > 22 ? `${w.title.slice(0, 22)}…` : w.title;
+      showToast(
+        `${w.status === 'done' ? '✓' : '✕'} ${shortTitle} ${w.status === 'done' ? '已完成' : '执行出错'}${
+          durationText ? ` (${durationText})` : ''
+        }`
+      );
+      if (shouldAutoHandoff(w)) {
+        scheduleAutoHandoff(w, turnKey);
+      }
+    }
+
+    previousWorkerStates.set(w.id, { status: w.status, turnKey });
+  }
+}
+
 function shortPathName(p: string): string {
   if (!p) return '未设置目录';
   const segs = p.split('/').filter(Boolean);
   return segs[segs.length - 1] || p;
+}
+
+function resolveWorkerFilePath(w: Worker, filePath: string): string {
+  if (!filePath) return '';
+  if (filePath.startsWith('/')) return filePath;
+  const base = (w.worktreePath || w.cwd || '').replace(/\/+$/, '');
+  return base ? `${base}/${filePath.replace(/^\.\//, '')}` : filePath;
 }
 
 function formatCount(n?: number): string {
@@ -436,6 +683,103 @@ function renderUsageDrawerHtml(): string {
       </div>
       ${modelsHtml}
       <div class="hint">已完成会话自动保留最近 20 条（7 天内），删除或清空会话不影响历史用量统计。</div>
+    </section>
+  `;
+}
+
+function renderStructuredReportCard(w: Worker): string {
+  const r = w.structuredReport;
+  if (!r) return '';
+  const passed = Boolean(r.checksPassed);
+  const blockers = Array.isArray(r.blockers) ? r.blockers.filter(Boolean) : [];
+  const commands = Array.isArray(r.commandsRun) ? r.commandsRun.filter(Boolean) : [];
+  const files = Array.isArray(r.modifiedFiles) ? r.modifiedFiles.filter(Boolean) : [];
+  const needsFix = !passed || blockers.length > 0 || w.status === 'error';
+
+  return `
+    <section class="report-card">
+      <div class="report-head">
+        <span class="report-head-left">
+          <span class="badge ${passed ? 'badge-ok' : 'badge-warn'}">${passed ? '✓ 自检通过' : '! 需关注'}</span>
+          <span>结构化交卷报告</span>
+        </span>
+        ${
+          needsFix && w.status !== 'running'
+            ? `<button type="button" class="btn btn-xs btn-danger" id="quick-fix-btn" title="让 Codex 立即修复未通过项或阻塞问题">${ICONS.wrench} 一键修复</button>`
+            : ''
+        }
+      </div>
+      <div class="report-body">
+        ${r.summary ? `<p class="report-summary">${renderInlineMd(r.summary)}</p>` : ''}
+        ${
+          blockers.length > 0
+            ? `<div class="report-blockers">
+                <strong>阻塞 / 待确认项：</strong>
+                ${blockers.map((b) => `<span>• ${esc(b)}</span>`).join('')}
+              </div>`
+            : ''
+        }
+        ${
+          commands.length > 0
+            ? `<div class="report-block">
+                <span class="report-label">已执行验证 (${commands.length})</span>
+                <div class="report-cmds">
+                  ${commands.map((cmd) => `<div class="report-cmd">$ ${esc(cmd)}</div>`).join('')}
+                </div>
+              </div>`
+            : ''
+        }
+        ${
+          files.length > 0
+            ? `<div class="report-block">
+                <span class="report-label">改动文件 (${files.length})</span>
+                <div class="files-row">
+                  ${files
+                    .map((f) => {
+                      const abs = resolveWorkerFilePath(w, f);
+                      return `<button type="button" class="file-chip" data-open-native="${esc(abs)}" title="${esc(abs)}">${esc(shortPathName(f))}</button>`;
+                    })
+                    .join('')}
+                </div>
+              </div>`
+            : ''
+        }
+      </div>
+    </section>
+  `;
+}
+
+function renderTimelineCard(w: Worker): string {
+  const events = w.events || [];
+  if (events.length === 0) return '';
+  const expanded = expandedTimelineWorkerIds.has(w.id);
+  const latest = events[events.length - 1];
+  return `
+    <section class="timeline-card">
+      <button type="button" class="timeline-toggle" id="toggle-timeline-btn">
+        <span class="timeline-toggle-left">
+          ${expanded ? ICONS.chevronDown : ICONS.chevronRight}
+          <strong>执行轨迹 (${events.length} 步)</strong>
+          ${!expanded && latest ? `<span class="timeline-preview">· ${esc(latest.text)}</span>` : ''}
+        </span>
+        <span class="hint">${expanded ? '收起' : '展开'}</span>
+      </button>
+      ${
+        expanded
+          ? `<div class="timeline-list">
+              ${events
+                .map(
+                  (evt) => `
+                    <div class="timeline-item">
+                      <span class="live-event-text" title="${esc(evt.text)}">${esc(evt.text)}</span>
+                      <span class="live-event-ts">${esc(formatTime(evt.ts))}</span>
+                    </div>
+                  `
+                )
+                .join('')}
+            </div>`
+          : ''
+      }
     </section>
   `;
 }
@@ -578,17 +922,27 @@ function ensureTimers() {
       pollTimer = null;
     }
     if (idlePollTimer === null) {
-      idlePollTimer = window.setInterval(() => refreshState(false), 6000);
+      idlePollTimer = window.setInterval(() => refreshState(false), 2500);
     }
   }
 
   if (hasRunning && elapsedTimer === null) {
     elapsedTimer = window.setInterval(() => {
-      const el = document.getElementById('live-timer');
       const w = activeWorker();
-      if (el && w?.status === 'running') {
-        el.textContent = formatElapsed(w.turnStartedAt || w.updatedAt);
+      if (w?.status === 'running') {
+        const elapsedText = formatElapsed(w.turnStartedAt || w.updatedAt);
+        const el = document.getElementById('live-timer');
+        if (el) el.textContent = elapsedText;
+        const cardEl = document.getElementById('live-card-timer');
+        if (cardEl) cardEl.textContent = elapsedText;
       }
+      document.querySelectorAll<HTMLElement>('[data-tab-timer]').forEach((node) => {
+        const id = node.dataset.tabTimer;
+        const target = state.workers.find((x) => x.id === id);
+        if (target?.status === 'running') {
+          node.textContent = formatElapsed(target.turnStartedAt || target.updatedAt);
+        }
+      });
     }, 1000);
   } else if (!hasRunning && elapsedTimer !== null) {
     window.clearInterval(elapsedTimer);
@@ -625,6 +979,7 @@ async function refreshState(manual = false) {
       }
       const keepActive = state.activeWorkerId;
       state = incoming;
+      syncAutoHandoffFromMeta(state.meta);
       if (reqLogFor) {
         logWorkerId = reqLogFor;
       }
@@ -633,6 +988,7 @@ async function refreshState(manual = false) {
       } else if (!composingNew) {
         state.activeWorkerId = state.workers[0]?.id || null;
       }
+      detectWorkerTransitions(state.workers);
       syncFormFromContext(false);
       ensureTimers();
       const w = activeWorker();
@@ -688,7 +1044,7 @@ async function copyText(text: string, notice = '已复制到剪贴板') {
     showToast(notice);
     return;
   } catch {
-    // fallback for sandboxed iframes without Clipboard API permission
+    // fallback
   }
   try {
     const ta = document.createElement('textarea');
@@ -710,6 +1066,42 @@ async function copyText(text: string, notice = '已复制到剪贴板') {
   showToast('复制失败，请手动复制');
 }
 
+function autoResizePrompt(el?: HTMLTextAreaElement | null) {
+  const target = el || (document.getElementById('prompt-input') as HTMLTextAreaElement | null);
+  if (!target) return;
+  target.style.height = 'auto';
+  target.style.height = `${Math.min(150, Math.max(44, target.scrollHeight))}px`;
+}
+
+async function sendPromptToWorker(workerId: string, prompt: string) {
+  if (!prompt.trim() || busySubmit) return;
+  busySubmit = true;
+  render();
+  try {
+    const res = await callServer('app_send_reply', {
+      workerId,
+      prompt: prompt.trim(),
+      model: selectedModel,
+      effort: selectedEffort,
+    });
+    if (res?.isError) {
+      showToast(res.content?.[0]?.text || '发送失败');
+    } else if (res?.structuredContent?.state) {
+      stateGeneration += 1;
+      state = res.structuredContent.state;
+      syncAutoHandoffFromMeta(state.meta);
+      detectWorkerTransitions(state.workers);
+    }
+    syncFormFromContext(true);
+    ensureTimers();
+  } finally {
+    busySubmit = false;
+    render();
+    const main = document.getElementById('main-scroll');
+    if (main) main.scrollTop = main.scrollHeight;
+  }
+}
+
 async function handleSubmitPrompt() {
   const promptEl = document.getElementById('prompt-input') as HTMLTextAreaElement | null;
   const titleEl = document.getElementById('title-input') as HTMLInputElement | null;
@@ -719,6 +1111,12 @@ async function handleSubmitPrompt() {
   const submittedRaw = promptEl.value;
   const prompt = submittedRaw.trim();
   if (!prompt || busySubmit) return;
+
+  const w = activeWorker();
+  if (w && !composingNew && w.status === 'running') {
+    showToast('当前 Worker 执行中，请等待完成或先点击停止');
+    return;
+  }
 
   draftPrompts.set(submitKey, submittedRaw);
   if (titleEl) draftNewTitle = titleEl.value;
@@ -730,7 +1128,6 @@ async function handleSubmitPrompt() {
   render();
 
   try {
-    const w = activeWorker();
     if (!w || composingNew) {
       const res = await callServer('app_start_worker', {
         title: titleVal || undefined,
@@ -746,17 +1143,15 @@ async function handleSubmitPrompt() {
       } else if (res?.structuredContent?.state) {
         stateGeneration += 1;
         state = res.structuredContent.state;
+        syncAutoHandoffFromMeta(state.meta);
+        detectWorkerTransitions(state.workers);
         composingNew = false;
         showConfigDrawer = false;
         showDiffDrawer = false;
         showLogDrawer = false;
         renamingWorkerId = null;
-        if (draftPrompts.get('NEW') === submittedRaw) {
-          draftPrompts.delete('NEW');
-        }
-        if (draftNewTitle.trim() === titleVal) {
-          draftNewTitle = '';
-        }
+        if (draftPrompts.get('NEW') === submittedRaw) draftPrompts.delete('NEW');
+        if (draftNewTitle.trim() === titleVal) draftNewTitle = '';
         const curPrompt = document.getElementById('prompt-input') as HTMLTextAreaElement | null;
         const curTitle = document.getElementById('title-input') as HTMLInputElement | null;
         if (curPrompt && curPrompt.dataset?.draftKey === 'NEW' && curPrompt.value === submittedRaw) {
@@ -779,6 +1174,8 @@ async function handleSubmitPrompt() {
       } else if (res?.structuredContent?.state) {
         stateGeneration += 1;
         state = res.structuredContent.state;
+        syncAutoHandoffFromMeta(state.meta);
+        detectWorkerTransitions(state.workers);
         if (draftPrompts.get(targetWorkerId) === submittedRaw) {
           draftPrompts.delete(targetWorkerId);
         }
@@ -798,8 +1195,9 @@ async function handleSubmitPrompt() {
   }
 }
 
-async function handleHandoffToGemini(w: Worker) {
-  if (!canMessageHost) return;
+async function handleHandoffToGemini(w: Worker, options: { auto?: boolean } = {}): Promise<boolean> {
+  if (!canMessageHost) return false;
+  const isAuto = Boolean(options.auto);
   const imageArtifacts = (w.artifacts || []).filter((a) => a.kind === 'image').map((a) => a.path);
   const fileArtifacts = (w.artifacts || []).filter((a) => a.kind === 'file').map((a) => a.path);
   const summary = (w.lastMessage || w.error || '').slice(0, 1200);
@@ -809,16 +1207,18 @@ async function handleHandoffToGemini(w: Worker) {
       : w.status === 'running'
       ? '仍在执行中（当前为中途汇报）'
       : `状态为 ${statusLabel(w.status)}`;
+  const durationText = formatDuration(w.turnStartedAt, w.updatedAt);
+  const remainingRunning = state.workers.filter((x) => x.status === 'running' && x.id !== w.id).length;
 
   const text = [
-    `Codex Worker [${w.title}] (${w.id}, 模型 ${w.model}/${w.effort}${w.mode === 'review' ? ', Review' : ''}) ${statusDesc}，请 Gemini 负责验收：`,
+    `${isAuto ? '[自动通知] ' : ''}Codex Worker [${w.title}] (${w.id}, 模型 ${w.model}/${w.effort}${w.mode === 'review' ? ', Review' : ''}) ${statusDesc}${durationText ? `（耗时 ${durationText}）` : ''}，请 Gemini 立即接管并验收：`,
     `- 工作目录: \`${w.cwd}\``,
     w.worktreePath ? `- 隔离 Worktree: \`${w.worktreePath}\`${w.worktreeBranch ? ` (分支 \`${w.worktreeBranch}\`)` : ''}` : '',
-    `- 状态: ${statusLabel(w.status)}`,
+    `- 状态: ${statusLabel(w.status)}${remainingRunning > 0 ? `（另有 ${remainingRunning} 个并行 Worker 仍在运行中）` : '（当前无其他运行中 Worker，可直接推进下一步）'}`,
     imageArtifacts.length ? `- 生成图片产物:\n  ${imageArtifacts.map((p) => `\`${p}\``).join('\n  ')}` : '',
     fileArtifacts.length ? `- 变更文件:\n  ${fileArtifacts.map((p) => `\`${p}\``).join('\n  ')}` : '',
     summary ? `\nCodex 汇报摘要：\n${summary}` : '',
-    `\n请审阅产物或 \`git diff\`（worktree 改动需经审核后再决定是否合并）；如有前端或图片产物，请亲自把关视觉审美。`,
+    `\n请立即审阅产物或 \`git diff\`（worktree 改动需经审核后再决定是否合并），并继续执行下一步计划；如有前端或图片产物，请亲自把关视觉审美。`,
   ]
     .filter(Boolean)
     .join('\n');
@@ -829,12 +1229,64 @@ async function handleHandoffToGemini(w: Worker) {
       content: [{ type: 'text', text }],
     });
     if (res?.isError) {
-      showToast('发送到主对话被拒绝');
-    } else {
-      showToast('已发送给 Gemini 主对话');
+      if (!isAuto) showToast('发送到主对话被拒绝');
+      return false;
     }
+    showToast(isAuto ? `已自动通知 Gemini 接管 [${w.title}]` : '已发送给 Gemini 主对话');
+    return true;
   } catch {
-    showToast('发送到主对话失败');
+    if (!isAuto) showToast('发送到主对话失败');
+    return false;
+  }
+}
+
+async function handleHandoffAllDoneToGemini() {
+  if (!canMessageHost) return;
+  const doneWorkers = state.workers.filter((w) => w.status === 'done');
+  if (doneWorkers.length === 0) return;
+  const blocks = doneWorkers.map((w, idx) => {
+    const files = (w.structuredReport?.modifiedFiles || w.changedFiles || []).slice(0, 8);
+    const summary = (w.structuredReport?.summary || w.lastMessage || '').slice(0, 420);
+    return [
+      `${idx + 1}. **${w.title}** (\`${w.id}\`, ${w.model}/${w.effort})`,
+      `   - 目录: \`${w.worktreePath || w.cwd}\`${w.worktreeBranch ? ` (分支 \`${w.worktreeBranch}\`)` : ''}`,
+      files.length ? `   - 改动文件: ${files.map((f) => `\`${f}\``).join(', ')}` : '',
+      summary ? `   - 摘要: ${summary}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  });
+
+  const text = [
+    `以下 ${doneWorkers.length} 个 Codex Worker 已全部完成，请 Gemini 统一审阅验收并推进下一步：`,
+    '',
+    ...blocks,
+    '',
+    '请逐一核查 `git diff`（worktree 改动需经审核后再合并），运行构建/测试验证，并继续下一步计划。',
+  ].join('\n');
+
+  try {
+    const res = await app.sendMessage({
+      role: 'user',
+      content: [{ type: 'text', text }],
+    });
+    if (res?.isError) {
+      showToast('批量转交被主对话拒绝');
+      return;
+    }
+    for (const w of doneWorkers) {
+      cancelPendingAutoHandoff(w.id);
+      autoHandedOffTurns.add(`${w.id}:${workerTurnKey(w)}`);
+      const notice = unreadCompletedWorkers.get(w.id);
+      if (notice) {
+        notice.bannerDismissed = true;
+        notice.tabUnread = false;
+      }
+    }
+    showToast(`已将 ${doneWorkers.length} 个已完成任务全部交给 Gemini`);
+    render();
+  } catch {
+    showToast('批量转交失败');
   }
 }
 
@@ -875,6 +1327,7 @@ function render() {
   const draftTitle = draftNewTitle;
 
   const runningCount = state.workers.filter((x) => x.status === 'running').length;
+  const doneCount = state.workers.filter((x) => x.status === 'done').length;
   const finishedCount = state.workers.filter((x) => x.status !== 'running').length;
   const efforts = getEffortsForModel(selectedModel || state.meta.defaultModel);
   if (!efforts.some((e) => e.effort === selectedEffort)) {
@@ -888,13 +1341,37 @@ function render() {
   const tabsHtml = state.workers
     .map((item) => {
       const isActive = !composingNew && item.id === state.activeWorkerId;
+      const isRunning = item.status === 'running';
+      const notice = unreadCompletedWorkers.get(item.id);
+      const isUnread = Boolean(notice?.tabUnread && !isRunning);
+      const isConfirmingDel = confirmDeleteWorkerId === item.id;
+      const tabStateClass = isRunning
+        ? 'is-running'
+        : isUnread
+        ? notice?.status === 'error'
+          ? 'is-unread-error'
+          : 'is-unread-done'
+        : '';
+      const leadingIndicator = isRunning
+        ? '<span class="spinner sm" aria-hidden="true"></span>'
+        : `<span class="dot ${statusDotClass(item.status)}"></span>`;
+      const trailingIndicator = isRunning
+        ? `<span class="tab-elapsed" data-tab-timer="${esc(item.id)}">${formatElapsed(
+            item.turnStartedAt || item.updatedAt
+          )}</span>`
+        : isUnread
+        ? `<span class="tab-done-badge ${notice?.status === 'error' ? 'error' : ''}" title="${
+            notice?.status === 'error' ? '执行出错' : '刚刚完成'
+          }">${notice?.status === 'error' ? '!' : '✓'}</span>`
+        : '';
       return `
-        <div class="worker-tab ${isActive ? 'active' : ''}">
-          <button type="button" class="worker-tab-select" data-select-worker="${esc(item.id)}" title="${esc(item.title)} (${esc(item.model)})">
-            <span class="dot ${statusDotClass(item.status)}"></span>
+        <div class="worker-tab ${isActive ? 'active' : ''} ${tabStateClass}">
+          <button type="button" class="worker-tab-select" data-select-worker="${esc(item.id)}" title="${esc(item.title)} (${esc(item.model)} · ${statusLabel(item.status)})">
+            ${leadingIndicator}
             <span class="worker-tab-title">${esc(item.title)}</span>
+            ${trailingIndicator}
           </button>
-          <button type="button" class="worker-tab-close" data-delete-worker="${esc(item.id)}" aria-label="关闭 ${esc(item.title)}" title="关闭">×</button>
+          <button type="button" class="worker-tab-close ${isConfirmingDel ? 'confirming' : ''}" data-delete-worker="${esc(item.id)}" aria-label="关闭 ${esc(item.title)}" title="${isConfirmingDel ? '再次点击确认关闭' : '关闭'}">${isConfirmingDel ? '确认?' : '×'}</button>
         </div>
       `;
     })
@@ -926,12 +1403,11 @@ function render() {
         <p class="empty-title">${composingNew ? '新建并行 Codex Worker' : 'Codex Studio 已就绪'}</p>
         <p class="empty-desc">
           输入指令即可调用本机 Codex（走你的 ChatGPT 订阅）。<br/>
-          支持随时点右上角 <b>+ 新建</b> 多开并行，生成的代码和图片产物都会实时呈现在这里。
+          支持随时多开并行；模型、目录与自动接管设置均可在底部工具栏快速切换。
         </p>
       </div>
     `;
   } else {
-    const latestEvt = w.events?.[w.events.length - 1];
     const imageArtifacts = (w.artifacts || []).filter((a) => a.kind === 'image');
     const fileArtifacts = (w.artifacts || []).filter((a) => a.kind !== 'image');
 
@@ -941,11 +1417,7 @@ function render() {
           <div class="artifacts-section">
             <div class="artifacts-head">
               <span>产物输出 (${imageArtifacts.length} 图 · ${fileArtifacts.length} 文件)</span>
-              ${
-                imageArtifacts.length > 0
-                  ? `<span class="hint">点击图片放大 · 支持原生标签打开</span>`
-                  : ''
-              }
+              ${imageArtifacts.length > 0 ? '<span class="hint">点击图片放大</span>' : ''}
             </div>
             ${
               imageArtifacts.length > 0
@@ -964,16 +1436,15 @@ function render() {
                                 uri
                                   ? `<img src="${uri}" alt="${esc(img.name)}" />`
                                   : failed
-                                  ? `<span class="image-thumb-loading">加载失败 · 点此重试</span>`
-                                  : `<span class="image-thumb-loading">加载预览中…</span>`
+                                  ? '<span class="image-thumb-loading">加载失败 · 重试</span>'
+                                  : '<span class="image-thumb-loading">加载中…</span>'
                               }
                             </button>
                             <div class="image-card-foot">
                               <span class="image-name" title="${esc(img.path)}">${esc(img.name)}</span>
                               <div class="action-bar">
-                                <button class="btn btn-xs btn-ghost" data-save-artifact="${esc(img.path)}" title="复制到当前项目目录">存项目</button>
-                                <button class="btn btn-xs btn-ghost" data-open-native="${esc(img.path)}" title="在标签页打开原图">打开</button>
-                                <button class="btn btn-xs btn-ghost" data-copy-path="${esc(img.path)}" title="复制完整路径">路径</button>
+                                <button type="button" class="btn btn-xs btn-ghost" data-save-artifact="${esc(img.path)}" title="复制到当前项目目录">存项目</button>
+                                <button type="button" class="btn btn-xs btn-ghost" data-open-native="${esc(img.path)}" title="在标签页打开原图">打开</button>
                               </div>
                             </div>
                           </div>
@@ -1004,9 +1475,13 @@ function render() {
         const who =
           m.role === 'user'
             ? m.source === 'gemini'
-              ? '<span class="badge badge-gemini">Gemini 派单</span>'
-              : '<span class="badge badge-sidebar">我</span>'
-            : `<span class="badge badge-model">${esc(m.model || w.model)} · ${esc(m.effort || w.effort)}</span>`;
+              ? '<span class="badge badge-accent">Gemini 派单</span>'
+              : '<span class="badge badge-neutral">我</span>'
+            : `<span class="badge badge-neutral">${esc(m.model || w.model)} · ${esc(m.effort || w.effort)}</span>`;
+        const isLongUserPrompt =
+          m.role === 'user' && (m.text.length > 280 || m.text.split(/\r?\n/).length > 5);
+        const msgKey = `${w.id}:${m.id}`;
+        const isCollapsed = isLongUserPrompt && !expandedMsgIds.has(msgKey);
         return `
           <div class="msg ${m.role}">
             <div class="msg-head">
@@ -1015,7 +1490,14 @@ function render() {
           formatTime(m.ts)
         )}</span></span>
             </div>
-            <div class="msg-body">${renderMessageHtml(m.text)}</div>
+            <div class="msg-body ${isCollapsed ? 'collapsed' : ''}">${renderMessageHtml(m.text)}</div>
+            ${
+              isLongUserPrompt
+                ? `<button type="button" class="msg-expand-btn" data-toggle-msg="${esc(msgKey)}">${
+                    isCollapsed ? '展开完整指令' : '收起指令'
+                  }</button>`
+                : ''
+            }
           </div>
         `;
       })
@@ -1025,34 +1507,36 @@ function render() {
 
     const diffDrawerHtml =
       showDiffDrawer && diffContent && diffWorkerId === w.id
-        ? `
-          <div class="drawer-box">
-            <div class="drawer-head">
-              <span>${diffContent.isWorktree ? 'Worktree Diff' : 'Git Diff'} (${esc(
-            diffContent.branch || '非 Git 目录'
-          )})</span>
-              <button class="btn btn-xs btn-ghost" id="close-diff-btn">收起</button>
-            </div>
-            <pre class="drawer-pre">${esc(
+        ? (() => {
+            const rawDiff =
               diffContent.error ||
-                (!diffContent.isGit
-                  ? '当前目录不是 Git 仓库'
-                  : [
-                      diffContent.inspectPath ? `检查路径: ${diffContent.inspectPath}` : '',
-                      diffContent.worktrees && diffContent.worktrees.length > 1
-                        ? `活跃 Worktrees (${diffContent.worktrees.length}):\n${diffContent.worktrees
-                            .map((wt) => `  • ${wt.branch || '(detached)'} -> ${wt.path}`)
-                            .join('\n')}`
-                        : '',
-                      diffContent.status,
-                      diffContent.stat,
-                      diffContent.diff,
-                    ]
-                      .filter(Boolean)
-                      .join('\n\n') || '工作区干净，暂无未提交改动')
-            )}</pre>
-          </div>
-        `
+              (!diffContent.isGit
+                ? '当前目录不是 Git 仓库'
+                : [
+                    diffContent.inspectPath ? `检查路径: ${diffContent.inspectPath}` : '',
+                    diffContent.worktrees && diffContent.worktrees.length > 1
+                      ? `活跃 Worktrees (${diffContent.worktrees.length}):\n${diffContent.worktrees
+                          .map((wt) => `  • ${wt.branch || '(detached)'} -> ${wt.path}`)
+                          .join('\n')}`
+                      : '',
+                    diffContent.status,
+                    diffContent.stat,
+                    diffContent.diff,
+                  ]
+                    .filter(Boolean)
+                    .join('\n\n') || '工作区干净，暂无未提交改动');
+            return `
+              <div class="drawer-box">
+                <div class="drawer-head">
+                  <span>${diffContent.isWorktree ? 'Worktree Diff' : 'Git Diff'} (${esc(
+              diffContent.branch || '非 Git 目录'
+            )})</span>
+                  <button type="button" class="btn btn-xs btn-ghost" id="close-diff-btn">收起</button>
+                </div>
+                <pre class="drawer-pre">${renderHighlightedDiff(rawDiff)}</pre>
+              </div>
+            `;
+          })()
         : '';
 
     const logDrawerHtml =
@@ -1061,69 +1545,145 @@ function render() {
           <div class="drawer-box">
             <div class="drawer-head">
               <span>原始执行日志（末尾 100 行）</span>
-              <button class="btn btn-xs btn-ghost" id="close-log-btn">收起</button>
+              <button type="button" class="btn btn-xs btn-ghost" id="close-log-btn">收起</button>
             </div>
-            <pre class="drawer-pre">${esc(state.logTail || '暂无日志')}</pre>
+            <pre class="drawer-pre plain">${esc(state.logTail || '暂无日志')}</pre>
           </div>
         `
+        : '';
+
+    const completionNotice = unreadCompletedWorkers.get(w.id);
+    const showCompletionBanner = Boolean(
+      completionNotice && !completionNotice.bannerDismissed && (w.status === 'done' || w.status === 'error')
+    );
+    const completionBannerHtml = showCompletionBanner
+      ? (() => {
+          const isErr = w.status === 'error';
+          const changedCount = (w.changedFiles || []).length;
+          const subParts = [
+            completionNotice?.durationText ? `耗时 ${completionNotice.durationText}` : '',
+            changedCount > 0 ? `变更 ${changedCount} 个文件` : '',
+            completionNotice?.autoNotified
+              ? '已自动通知 Gemini 主对话接管'
+              : canMessageHost && shouldAutoHandoff(w)
+              ? '即将自动通知 Gemini 主对话…'
+              : canMessageHost
+              ? '可点击右侧按钮交由 Gemini 验收'
+              : '',
+          ].filter(Boolean);
+          return `
+            <div class="completion-banner ${isErr ? 'error' : ''}">
+              <div class="completion-banner-main">
+                <span class="completion-banner-title">
+                  <span class="tab-done-badge ${isErr ? 'error' : ''}">${isErr ? '!' : '✓'}</span>
+                  <span>${isErr ? 'Codex 任务执行出错' : 'Codex 任务已完成'}</span>
+                </span>
+                ${subParts.length ? `<span class="completion-banner-sub">${esc(subParts.join(' · '))}</span>` : ''}
+              </div>
+              <div class="action-bar">
+                ${
+                  canMessageHost
+                    ? `<button type="button" class="btn btn-xs btn-primary" id="banner-handoff-btn">${ICONS.sparkles} 交给 Gemini</button>`
+                    : ''
+                }
+                <button type="button" class="btn btn-xs btn-ghost" id="dismiss-banner-btn">知道了</button>
+              </div>
+            </div>
+          `;
+        })()
       : '';
 
+    const liveRunningCardHtml =
+      w.status === 'running'
+        ? (() => {
+            const recentEvents = (w.events || []).slice(-3);
+            return `
+              <div class="live-running-card">
+                <div class="running-progress-bar"></div>
+                <div class="live-running-head">
+                  <span class="live-running-head-left">
+                    <span class="spinner" aria-hidden="true"></span>
+                    <span>Codex 正在执行中…</span>
+                  </span>
+                  <span class="timer-pill" id="live-card-timer">${formatElapsed(w.turnStartedAt || w.updatedAt)}</span>
+                </div>
+                <div class="live-running-events">
+                  ${
+                    recentEvents.length > 0
+                      ? recentEvents
+                          .map(
+                            (evt) => `
+                              <div class="live-event-row">
+                                <span class="live-event-text" title="${esc(evt.text)}">• ${esc(evt.text)}</span>
+                                <span class="live-event-ts">${esc(formatTime(evt.ts))}</span>
+                              </div>
+                            `
+                          )
+                          .join('')
+                      : '<div class="live-event-row"><span class="live-event-text">• 正在等待 Codex 输出执行事件…</span></div>'
+                  }
+                </div>
+              </div>
+            `;
+          })()
+        : '';
+
     mainHtml = `
+      ${completionBannerHtml}
       <div class="status-card">
         <div class="status-left">
-          <span class="dot ${statusDotClass(w.status)}"></span>
+          ${
+            w.status === 'running'
+              ? '<span class="spinner sm" aria-hidden="true"></span>'
+              : `<span class="dot ${statusDotClass(w.status)}"></span>`
+          }
           <strong>${statusLabel(w.status)}</strong>
           ${
             w.status === 'running'
               ? `<span class="timer-pill" id="live-timer">${formatElapsed(w.turnStartedAt || w.updatedAt)}</span>`
               : ''
           }
-          ${w.mode === 'review' ? '<span class="badge badge-gemini">Review</span>' : ''}
+          ${w.mode === 'review' ? '<span class="badge badge-neutral">Review</span>' : ''}
           ${
             w.useWorktree
-              ? `<span class="badge badge-worktree" title="${esc(w.worktreePath || '独立 worktree')}">${esc(
+              ? `<span class="badge badge-neutral" title="${esc(w.worktreePath || '独立 worktree')}">${esc(
                   w.worktreeBranch || 'worktree'
                 )}</span>`
               : ''
           }
-          ${
-            w.structuredReport
-              ? `<span class="badge ${w.structuredReport.checksPassed ? 'badge-sidebar' : 'badge-worktree'}">${
-                  w.structuredReport.checksPassed ? '自检通过' : '需关注'
-                }</span>`
-              : ''
-          }
           ${formatUsageBadge(w.totalUsage || w.usage)}
-          ${latestEvt ? `<span class="status-event" title="${esc(latestEvt.text)}">${esc(latestEvt.text)}</span>` : ''}
         </div>
         <div class="action-bar">
           ${
             w.status === 'running'
-              ? `<button class="btn btn-xs btn-danger" id="stop-worker-btn">停止</button>`
+              ? `<button type="button" class="btn btn-xs btn-danger" id="stop-worker-btn">${ICONS.stop} 停止</button>`
               : ''
           }
-          <button class="btn btn-xs btn-ghost" id="rename-worker-btn" title="重命名">改名</button>
-          <button class="btn btn-xs" id="toggle-diff-btn">Diff</button>
-          <button class="btn btn-xs" id="toggle-log-btn">日志</button>
-          <button class="btn btn-xs btn-handoff" id="handoff-btn" ${
+          <button type="button" class="btn btn-icon" id="rename-worker-btn" title="重命名会话">${ICONS.edit}</button>
+          <button type="button" class="btn btn-icon ${showDiffDrawer && diffWorkerId === w.id ? 'active' : ''}" id="toggle-diff-btn" title="查看 Git Diff">${ICONS.diff}</button>
+          <button type="button" class="btn btn-icon ${showLogDrawer && logWorkerId === w.id ? 'active' : ''}" id="toggle-log-btn" title="查看原始执行日志">${ICONS.terminal}</button>
+          <button type="button" class="btn btn-xs btn-handoff" id="handoff-btn" ${
             canMessageHost ? '' : 'disabled title="请在对话右侧辅助栏中打开以启用一键转交"'
-          }>交给 Gemini</button>
+          }>${ICONS.sparkles} 交给 Gemini</button>
         </div>
         ${
           renamingWorkerId === w.id
             ? `<div class="rename-inline">
                 <input class="input" id="rename-input" value="${esc(renameDraft)}" placeholder="输入新的会话标题…" />
-                <button class="btn btn-xs btn-primary" id="save-rename-btn">保存</button>
-                <button class="btn btn-xs btn-ghost" id="cancel-rename-btn">取消</button>
+                <button type="button" class="btn btn-xs btn-primary" id="save-rename-btn">保存</button>
+                <button type="button" class="btn btn-xs btn-ghost" id="cancel-rename-btn">取消</button>
               </div>`
             : ''
         }
       </div>
+      ${renderStructuredReportCard(w)}
       ${artifactsHtml}
       ${errHtml}
       ${diffDrawerHtml}
       ${logDrawerHtml}
+      ${renderTimelineCard(w)}
       <div class="chat-list">${msgsHtml}</div>
+      ${liveRunningCardHtml}
     `;
   }
 
@@ -1164,14 +1724,13 @@ function render() {
     (!loginState && /^(?!.*\bnot\s+logged\s+in\b).*\blogged\s+in\b/i.test(loginRaw));
   const isCheckingLogin = loginState === 'checking' || (!loginState && loginRaw === 'Checking...');
   const authDotClass = runningCount > 0 ? 'running' : isLoggedIn || isCheckingLogin ? 'ok' : 'error';
-  const authLabel =
-    runningCount > 0
-      ? `${runningCount} 运行中`
-      : isLoggedIn
-      ? 'ChatGPT 订阅'
-      : isCheckingLogin
-      ? '检查登录中…'
-      : '未登录 Codex';
+  const authLabel = isLoggedIn
+    ? 'ChatGPT 订阅'
+    : isCheckingLogin
+    ? '检查登录中…'
+    : '未登录 Codex';
+
+  const isCurrentRunning = Boolean(w && !composingNew && w.status === 'running');
 
   root.innerHTML = `
     <div class="app-shell" ${lightboxArtifact ? 'aria-hidden="true" inert' : ''}>
@@ -1180,51 +1739,55 @@ function render() {
           <div class="brand-mark">&gt;_</div>
           <div class="brand-meta">
             <span class="brand-title">Codex</span>
-            <span class="brand-sub" title="${esc(loginRaw)}">
-              <span class="dot ${authDotClass}"></span>
-              <span>${esc(authLabel)}</span>
-            </span>
+            ${
+              runningCount > 0
+                ? `<span class="brand-running-pill" title="当前有 ${runningCount} 个 Codex 任务正在后台运行">
+                    <span class="spinner sm" aria-hidden="true"></span>
+                    <span>${runningCount} 进行中</span>
+                  </span>`
+                : `<span class="brand-sub" title="${esc(loginRaw)}">
+                    <span class="dot ${authDotClass}"></span>
+                    <span>${esc(authLabel)}</span>
+                  </span>`
+            }
           </div>
         </div>
         <div class="topbar-actions">
           ${
             finishedCount > 0
-              ? `<button class="btn btn-xs btn-ghost" id="clear-finished-btn" title="清理已完成会话">清空</button>`
+              ? `<button type="button" class="btn btn-icon" id="clear-finished-btn" title="清理已完成会话">${ICONS.trash}</button>`
               : ''
           }
-          <button class="btn btn-xs ${showUsageDrawer ? 'btn-primary' : 'btn-ghost'}" id="toggle-usage-btn" title="查看今日与累计 Token 用量统计">用量</button>
-          <button class="btn btn-xs btn-ghost" id="start-review-btn" title="用 codex exec review 对当前目录未提交改动做只读审查">审查</button>
-          <button class="btn btn-xs btn-ghost" id="refresh-btn" title="刷新">刷新</button>
-          <button class="btn btn-xs btn-primary" id="new-worker-btn">+ 新建</button>
+          <button type="button" class="btn btn-icon ${showUsageDrawer ? 'active' : ''}" id="toggle-usage-btn" title="Token 用量统计">${ICONS.chart}</button>
+          <button type="button" class="btn btn-icon" id="start-review-btn" title="只读对抗代码审查 (codex exec review)">${ICONS.shield}</button>
+          <button type="button" class="btn btn-icon" id="refresh-btn" title="刷新状态">${ICONS.refresh}</button>
+          <button type="button" class="btn btn-xs btn-primary" id="new-worker-btn">${ICONS.plus} 新建</button>
         </div>
       </header>
+      ${runningCount > 0 ? '<div class="running-progress-bar" aria-label="任务运行中"></div>' : ''}
 
-      <div class="worker-strip">
-        ${tabsHtml || '<span class="hint">暂无会话 · 点右上角新建或直接发送</span>'}
+      <div class="worker-bar">
+        <div class="worker-strip">
+          ${tabsHtml || '<span class="hint">暂无会话 · 点右上角新建或直接输入指令</span>'}
+        </div>
+        ${
+          canMessageHost && doneCount >= 2
+            ? `<button type="button" class="btn btn-xs btn-handoff" id="handoff-all-btn" title="将所有已完成的 Worker 汇总交给 Gemini 统一验收">${ICONS.sparkles} 全部验收 (${doneCount})</button>`
+            : ''
+        }
       </div>
 
-      <section class="config-bar">
-        <div class="config-summary-row">
-          <div class="pill-group">
-            <button class="meta-pill accent" id="toggle-config-btn" title="点击切换模型与推理强度">
-              ${esc(selectedModel)} · ${esc(selectedEffort)}
-            </button>
-            <button class="meta-pill" id="toggle-config-cwd-btn" title="${esc(selectedCwd)}">
-              📁 ${esc(shortPathName(selectedCwd))}
-            </button>
-            ${
-              (!w || composingNew) && selectedWorktree
-                ? `<span class="badge badge-worktree">worktree</span>`
-                : ''
-            }
-          </div>
-          <button class="btn btn-xs btn-ghost" id="toggle-config-arrow">${showConfigDrawer ? '收起' : '设置'}</button>
-        </div>
+      ${renderUsageDrawerHtml()}
 
+      <main class="main-body" id="main-scroll">
+        ${mainHtml}
+      </main>
+
+      <footer class="composer">
         ${
           showConfigDrawer
             ? `
-          <div class="config-drawer">
+          <div class="composer-settings-drawer">
             <div class="controls-grid">
               <div>
                 <label class="field-label">模型</label>
@@ -1251,35 +1814,50 @@ function render() {
         `
             : ''
         }
-      </section>
-      ${renderUsageDrawerHtml()}
-
-      <main class="main-body" id="main-scroll">
-        ${mainHtml}
-      </main>
-
-      <footer class="composer">
+        ${toastText ? `<div class="composer-toast">${esc(toastText)}</div>` : ''}
         ${
           !w || composingNew
             ? `<input class="input" id="title-input" placeholder="会话标题（可选，如：后端 API）" />`
             : ''
         }
-        <textarea class="textarea" id="prompt-input" data-draft-key="${esc(draftKey)}" placeholder="${
-          !w || composingNew
-            ? '给 Codex 下达指令（Enter 发送，Shift+Enter 换行）...'
-            : '继续向当前 Codex 追问或下发下一步（Enter 发送）...'
-        }"></textarea>
-        <div class="composer-foot">
-          <span class="hint">${
-            toastText
-              ? `<strong style="color:var(--accent)">${esc(toastText)}</strong>`
-              : w && !composingNew
-              ? `Thread ${esc(w.threadId ? w.threadId.slice(0, 8) : '待建立')}`
-              : 'Enter 发送 · 支持多开'
-          }</span>
-          <button class="btn btn-primary" id="send-btn" ${busySubmit || w?.status === 'running' ? 'disabled' : ''}>
-            ${busySubmit ? '启动中...' : w && !composingNew ? '发送' : '启动'}
-          </button>
+        <div class="composer-box">
+          <textarea class="textarea" id="prompt-input" rows="2" data-draft-key="${esc(draftKey)}" placeholder="${
+            !w || composingNew
+              ? '给 Codex 下达指令（Enter 发送，Shift+Enter 换行）...'
+              : isCurrentRunning
+              ? '任务执行中，可先在此预写下一轮追问…'
+              : '继续向当前 Codex 追问或下发下一步（Enter 发送）...'
+          }"></textarea>
+          <div class="composer-toolbar">
+            <div class="pill-group">
+              <button type="button" class="meta-pill" id="toggle-config-btn" title="切换模型与推理强度">
+                ${ICONS.sliders} ${esc(selectedModel)} · ${esc(selectedEffort)}
+              </button>
+              <button type="button" class="meta-pill" id="toggle-config-cwd-btn" title="${esc(selectedCwd)}">
+                ${ICONS.folder} ${esc(shortPathName(selectedCwd))}
+              </button>
+              <button
+                type="button"
+                class="meta-pill ${autoHandoffMode === 'off' ? 'auto-off' : 'auto-on'}"
+                id="toggle-auto-handoff-btn"
+                title="点击切换任务完成后是否自动通知 Gemini 主对话接管（全部 / 仅面板 / 关）"
+              >
+                ${ICONS.zap} ${esc(autoHandoffLabel(autoHandoffMode))}
+              </button>
+              ${
+                (!w || composingNew) && selectedWorktree
+                  ? '<span class="badge badge-neutral">worktree</span>'
+                  : ''
+              }
+            </div>
+            ${
+              isCurrentRunning
+                ? `<button type="button" class="btn btn-xs btn-danger" id="composer-stop-btn" title="停止当前运行中的 Codex">${ICONS.stop} 停止</button>`
+                : `<button type="button" class="btn btn-xs btn-primary" id="send-btn" ${busySubmit ? 'disabled' : ''}>
+                    ${ICONS.send} ${busySubmit ? '启动中...' : w && !composingNew ? '发送' : '启动'}
+                  </button>`
+            }
+          </div>
         </div>
       </footer>
     </div>
@@ -1293,6 +1871,7 @@ function render() {
   const nextCwd = document.getElementById('cwd-input') as HTMLInputElement | null;
   const nextMain = document.getElementById('main-scroll') as HTMLElement | null;
   if (nextPrompt && draftPrompt) nextPrompt.value = draftPrompt;
+  autoResizePrompt(nextPrompt);
   if (nextTitle && draftTitle) nextTitle.value = draftTitle;
   if (nextCwd && draftCwd && activeElId === 'cwd-input') nextCwd.value = draftCwd;
   if (lightboxArtifact) {
@@ -1355,6 +1934,7 @@ function bindEvents() {
       render();
     }
   });
+
   document.getElementById('start-review-btn')?.addEventListener('click', async () => {
     if (busySubmit) return;
     const targetCwd = selectedCwd || state.meta.defaultCwd;
@@ -1372,6 +1952,8 @@ function bindEvents() {
       } else if (res?.structuredContent?.state) {
         stateGeneration += 1;
         state = res.structuredContent.state;
+        syncAutoHandoffFromMeta(state.meta);
+        detectWorkerTransitions(state.workers);
         composingNew = false;
         showDiffDrawer = false;
         showLogDrawer = false;
@@ -1386,11 +1968,13 @@ function bindEvents() {
       render();
     }
   });
+
   document.getElementById('clear-finished-btn')?.addEventListener('click', async () => {
     const res = await callServer('app_clear_finished', {});
     if (res?.structuredContent?.state) {
       stateGeneration += 1;
       state = res.structuredContent.state;
+      detectWorkerTransitions(state.workers);
       renamingWorkerId = null;
       diffWorkerId = null;
       logWorkerId = null;
@@ -1400,13 +1984,36 @@ function bindEvents() {
     }
   });
 
+  document.getElementById('handoff-all-btn')?.addEventListener('click', () => {
+    handleHandoffAllDoneToGemini();
+  });
+
   const toggleConfig = () => {
     showConfigDrawer = !showConfigDrawer;
     render();
   };
   document.getElementById('toggle-config-btn')?.addEventListener('click', toggleConfig);
   document.getElementById('toggle-config-cwd-btn')?.addEventListener('click', toggleConfig);
-  document.getElementById('toggle-config-arrow')?.addEventListener('click', toggleConfig);
+
+  document.getElementById('toggle-auto-handoff-btn')?.addEventListener('click', () => {
+    const order: AutoHandoffMode[] = ['all', 'sidebar', 'off'];
+    const nextMode = order[(order.indexOf(autoHandoffMode) + 1) % order.length];
+    autoHandoffMode = nextMode;
+    if (nextMode === 'off') {
+      for (const workerId of Array.from(pendingAutoHandoffTimers.keys())) {
+        cancelPendingAutoHandoff(workerId);
+      }
+    }
+    callServer('app_save_prefs', { autoHandoff: nextMode }).catch(() => {});
+    showToast(
+      nextMode === 'all'
+        ? '已开启：所有 Codex 任务完成后自动通知 Gemini 接管'
+        : nextMode === 'sidebar'
+        ? '已切换：仅侧边栏任务完成后自动通知 Gemini'
+        : '已关闭自动通知，仅手动点击「交给 Gemini」'
+    );
+    render();
+  });
 
   document.getElementById('new-worker-btn')?.addEventListener('click', () => {
     composingNew = true;
@@ -1427,6 +2034,8 @@ function bindEvents() {
       if (!id) return;
       composingNew = false;
       state.activeWorkerId = id;
+      const notice = unreadCompletedWorkers.get(id);
+      if (notice) notice.tabUnread = false;
       prunePreviewQueue(id);
       showDiffDrawer = false;
       showLogDrawer = false;
@@ -1444,10 +2053,29 @@ function bindEvents() {
       e.stopPropagation();
       const id = (el as HTMLElement).dataset.deleteWorker;
       if (!id) return;
+      const target = state.workers.find((x) => x.id === id);
+      const notice = unreadCompletedWorkers.get(id);
+      const needsConfirm = Boolean(target?.status === 'running' || (notice && !notice.bannerDismissed));
+      if (needsConfirm && confirmDeleteWorkerId !== id) {
+        confirmDeleteWorkerId = id;
+        if (confirmDeleteTimer !== null) window.clearTimeout(confirmDeleteTimer);
+        confirmDeleteTimer = window.setTimeout(() => {
+          confirmDeleteWorkerId = null;
+          render();
+        }, 3000);
+        showToast('任务正在运行或尚未验收，再点一次确认关闭');
+        return;
+      }
+      confirmDeleteWorkerId = null;
+      if (confirmDeleteTimer !== null) {
+        window.clearTimeout(confirmDeleteTimer);
+        confirmDeleteTimer = null;
+      }
       const res = await callServer('app_delete_worker', { workerId: id });
       if (res?.structuredContent?.state) {
         stateGeneration += 1;
         state = res.structuredContent.state;
+        detectWorkerTransitions(state.workers);
         draftPrompts.delete(id);
         prunePreviewQueue(state.activeWorkerId);
         if (renamingWorkerId === id) renamingWorkerId = null;
@@ -1465,6 +2093,36 @@ function bindEvents() {
         render();
       }
     });
+  });
+
+  document.querySelectorAll('[data-toggle-msg]').forEach((el) => {
+    el.addEventListener('click', () => {
+      const key = (el as HTMLElement).dataset.toggleMsg;
+      if (!key) return;
+      if (expandedMsgIds.has(key)) expandedMsgIds.delete(key);
+      else expandedMsgIds.add(key);
+      render();
+    });
+  });
+
+  document.getElementById('toggle-timeline-btn')?.addEventListener('click', () => {
+    const w = activeWorker();
+    if (!w) return;
+    if (expandedTimelineWorkerIds.has(w.id)) expandedTimelineWorkerIds.delete(w.id);
+    else expandedTimelineWorkerIds.add(w.id);
+    render();
+  });
+
+  document.getElementById('quick-fix-btn')?.addEventListener('click', () => {
+    const w = activeWorker();
+    if (!w || w.status === 'running') return;
+    const blockers = w.structuredReport?.blockers?.filter(Boolean) || [];
+    const fixPrompt = [
+      '请立即修复上一轮交卷报告中未通过的校验项或阻塞问题：',
+      blockers.length ? blockers.map((b) => `- ${b}`).join('\n') : '- 请重新核查构建/单测失败原因并修复。',
+      '修复完成后重新执行验证命令并汇报结果。',
+    ].join('\n');
+    sendPromptToWorker(w.id, fixPrompt);
   });
 
   const commitRename = async () => {
@@ -1549,17 +2207,20 @@ function bindEvents() {
     render();
   });
 
-  document.getElementById('stop-worker-btn')?.addEventListener('click', async () => {
+  const stopActiveWorker = async () => {
     const w = activeWorker();
     if (!w) return;
     const res = await callServer('app_stop_worker', { workerId: w.id });
     if (res?.structuredContent?.state) {
       stateGeneration += 1;
       state = res.structuredContent.state;
+      detectWorkerTransitions(state.workers);
       ensureTimers();
       render();
     }
-  });
+  };
+  document.getElementById('stop-worker-btn')?.addEventListener('click', stopActiveWorker);
+  document.getElementById('composer-stop-btn')?.addEventListener('click', stopActiveWorker);
 
   document.getElementById('toggle-diff-btn')?.addEventListener('click', async () => {
     const w = activeWorker();
@@ -1573,9 +2234,7 @@ function bindEvents() {
     const seq = ++diffRequestSeq;
     const targetId = w.id;
     const res = await callServer('app_get_diff', { workerId: targetId });
-    if (seq !== diffRequestSeq || activeWorker()?.id !== targetId) {
-      return;
-    }
+    if (seq !== diffRequestSeq || activeWorker()?.id !== targetId) return;
     diffContent = res?.structuredContent?.diffInfo || { error: '无法获取 diff' };
     diffWorkerId = targetId;
     showDiffDrawer = true;
@@ -1607,9 +2266,33 @@ function bindEvents() {
     render();
   });
 
-  document.getElementById('handoff-btn')?.addEventListener('click', async () => {
+  const handoffActive = async () => {
     const w = activeWorker();
-    if (w) await handleHandoffToGemini(w);
+    if (!w) return;
+    cancelPendingAutoHandoff(w.id);
+    autoHandedOffTurns.add(`${w.id}:${workerTurnKey(w)}`);
+    const ok = await handleHandoffToGemini(w);
+    if (ok) {
+      const notice = unreadCompletedWorkers.get(w.id);
+      if (notice) {
+        notice.bannerDismissed = true;
+        notice.tabUnread = false;
+        render();
+      }
+    }
+  };
+  document.getElementById('handoff-btn')?.addEventListener('click', handoffActive);
+  document.getElementById('banner-handoff-btn')?.addEventListener('click', handoffActive);
+
+  document.getElementById('dismiss-banner-btn')?.addEventListener('click', () => {
+    const w = activeWorker();
+    if (!w) return;
+    const notice = unreadCompletedWorkers.get(w.id);
+    if (notice) {
+      notice.bannerDismissed = true;
+      notice.tabUnread = false;
+      render();
+    }
   });
 
   document.querySelectorAll('[data-open-lightbox]').forEach((el) => {
@@ -1617,9 +2300,7 @@ function bindEvents() {
       const path = (el as HTMLElement).dataset.openLightbox;
       const w = activeWorker();
       const found = w?.artifacts?.find((a) => a.path === path) || null;
-      if (found) {
-        openLightbox(found, el as HTMLElement);
-      }
+      if (found) openLightbox(found, el as HTMLElement);
     });
   });
 
@@ -1636,10 +2317,7 @@ function bindEvents() {
     });
   });
 
-  document.getElementById('close-lightbox-btn')?.addEventListener('click', () => {
-    closeLightbox();
-  });
-
+  document.getElementById('close-lightbox-btn')?.addEventListener('click', closeLightbox);
   document.getElementById('lightbox-backdrop')?.addEventListener('click', (e) => {
     if ((e.target as HTMLElement).id === 'lightbox-backdrop' || (e.target as HTMLElement).classList.contains('lightbox-stage')) {
       closeLightbox();
@@ -1652,10 +2330,7 @@ function bindEvents() {
       const path = (el as HTMLElement).dataset.saveArtifact;
       const w = activeWorker();
       if (!path) return;
-      const res = await callServer('app_copy_artifact', {
-        path,
-        workerId: w?.id,
-      });
+      const res = await callServer('app_copy_artifact', { path, workerId: w?.id });
       if (res?.isError) {
         showToast(res.content?.[0]?.text || '保存失败');
       } else {
@@ -1697,7 +2372,9 @@ function bindEvents() {
   });
 
   document.getElementById('prompt-input')?.addEventListener('input', (e) => {
-    draftPrompts.set(currentDraftKey(), (e.target as HTMLTextAreaElement).value);
+    const ta = e.target as HTMLTextAreaElement;
+    draftPrompts.set(currentDraftKey(), ta.value);
+    autoResizePrompt(ta);
   });
 
   document.getElementById('send-btn')?.addEventListener('click', handleSubmitPrompt);
@@ -1714,7 +2391,6 @@ function applyContextTheme(ctx: any) {
   if (!ctx) return;
   const hasFixedHeight = Number(ctx.containerDimensions?.height || 0) > 0;
   const maxH = Number(ctx.containerDimensions?.maxHeight || 0);
-  // 仅在无固定高度、仅有 maxHeight 的聊天内联气泡模式下限制高度；侧边栏与全屏边栏始终 100vh 铺满
   const isInlineBubble = !hasFixedHeight && Number.isFinite(maxH) && maxH > 0;
   document.documentElement.classList.toggle('inline-mode', isInlineBubble);
   if (isInlineBubble) {
@@ -1738,6 +2414,9 @@ window.addEventListener('keydown', (e) => {
       closeLightbox();
     } else if (renamingWorkerId) {
       renamingWorkerId = null;
+      render();
+    } else if (showConfigDrawer) {
+      showConfigDrawer = false;
       render();
     }
     return;
@@ -1776,6 +2455,8 @@ app.ontoolresult = (result: any) => {
     stateGeneration += 1;
     const incoming = result.structuredContent as PanelState;
     state = incoming;
+    syncAutoHandoffFromMeta(state.meta);
+    detectWorkerTransitions(state.workers);
     if (state.meta?.defaultCwd && pinnedCwd && !state.meta.workspaces.includes(pinnedCwd)) {
       state.meta.workspaces.unshift(pinnedCwd);
     }
@@ -1789,7 +2470,6 @@ app.ontoolresult = (result: any) => {
       logTail: state.logTail || '',
     });
     render();
-    // 若 open_codex_panel 为满足 1 MiB 上限返回了裁剪态，立即拉取完整数据
     if (incoming.workers.some((w: any) => w._compacted)) {
       refreshState(true);
     }

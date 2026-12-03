@@ -60,16 +60,21 @@ node ~/.gemini/config/plugins/codex-panel/skills/codex-commander/scripts/dispatc
 
 常用参数：
 * `--worktree`：开启独立 Git worktree 隔离（**多开并行时强烈建议开启**，避免不同 Worker 互相踩文件）。
-* `--structured`：自动附带 `--output-schema`（[report-schema.json](./scripts/report-schema.json)），强制 Codex 结束时返回标准 JSON 交卷报告（`status` / `modifiedFiles` / `commandsRun` / `checksPassed` / `blockers`），大幅降低验收歧义。
+* `--structured`：自动附带 `--output-schema`（`scripts/report-schema.json`），强制 Codex 结束时返回标准 JSON 交卷报告（`status` / `modifiedFiles` / `commandsRun` / `checksPassed` / `blockers`），大幅降低验收歧义。
 * `--review --uncommitted`（或 `--review --base main`）：以只读对抗式审查模式启动 `codex exec review`，专门用来交叉审校已完成代码中的竞态、边界缺陷或安全隐患。
 * `--resume <THREAD_ID>` 或 `--worker <WORKER_ID>`：在已有会话上继续追问或修错。
 * `--sandbox workspace-write|read-only`：默认 `workspace-write`（自动对应 `--approve-for-me` 沙盒授权，不可与 `-s` 同时传递）。
 * `--image <PATH>`：附带 UI 设计图或截图给 Codex 参考。
 
-**多开并行原则**：
-* 同时并发启动 **2～3 个** 后台 `dispatch.mjs` 命令（`WaitMsBeforeAsync: 500`）即可实现 Swarm 式多开并行；并发过多容易触发 GPT 订阅限流。
-* 侧边栏面板通过独立 `detached` 守护进程运行 Codex，刷新或重载插件不会中断在跑的长任务。
-* 若某次需要提醒用户打开侧边栏监控面板，可调用 `codex-panel_panel` 的 `open_codex_panel` 工具。
+**多开并行与自动接管铁律**：
+* 同时并发启动 **2～3 个** 后台 `dispatch.mjs` 命令即可实现 Swarm 式多开并行；并发过多容易触发 GPT 订阅限流。
+* **强制后台唤醒参数**：调用 `run_command` 启动 `dispatch.mjs` 时，**必须**使用 `WaitMsBeforeAsync: 500`、`IsDaemon: false`（严禁设为 `true`，否则不会在退出时触发主对话自动唤醒）并设置 `NotificationTimeoutSeconds: 300`（防止长任务静默无反馈）。
+* **派单可见性联动**：派发 Worker 时同步更新 `update_steps` / `update_focus`，并在本会话首次派单时调用 `codex-panel_panel` 的 `open_codex_panel`（传入当前 `cwd`），让用户可在侧边栏直接观察实时进度条、运行事件流和完成横幅。
+* **派单后静候与自动接管**：所有本批次并行 `dispatch.mjs` 启动后，简要告知用户已派发哪些 Worker 及其职责，然后**立即结束当前回合**（严禁循环轮询或 `sleep`），等待系统后台任务完成通知或侧边栏 `[自动通知]` 唤醒：
+  * 若某并行 Worker 先完成而同批次仍有其他 Worker 在运行，简短同步已完成项后再次结束回合继续等待；
+  * **一旦最后一个并行 Worker 完成，立即自动进入 Step 4（审阅 diff、确认合并、运行构建/测试并继续执行后续计划），绝不干等用户催问“完成了吗”**；
+  * 若同时收到后台任务退出通知与侧边栏 `[自动通知]`，视为同一完成事件去重处理，勿重复验收。
+* 侧边栏面板通过独立 `detached` 守护进程运行 Codex，刷新或重载插件不会中断在跑的长任务；面板默认开启「⚡ 自动接管」，任务完成后会自动将结果回传主对话。
 
 **派发 Prompt 必备 4 要素**：
 1. 明确目标与交付标准；
