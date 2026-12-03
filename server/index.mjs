@@ -13,6 +13,7 @@ import {
   getUsageSummary,
   getWorker,
   listWorkers,
+  normalizeSpeed,
   readWorkerLogTail,
   releaseAutoHandoff,
   renameWorker,
@@ -131,6 +132,7 @@ function compactStateForCallToolResult(state) {
       cwd: w.cwd,
       model: w.model,
       effort: w.effort,
+      speed: w.speed,
       status: w.status,
       threadId: w.threadId,
       updatedAt: w.updatedAt,
@@ -195,6 +197,7 @@ const TOOLS = [
         cwd: { type: 'string' },
         model: { type: 'string' },
         effort: { type: 'string' },
+        speed: { type: 'string', enum: ['standard', 'priority', 'flex', 'fast'] },
         sandbox: { type: 'string', enum: ['read-only', 'workspace-write'] },
         useWorktree: { type: 'boolean' },
       },
@@ -212,6 +215,7 @@ const TOOLS = [
         cwd: { type: 'string' },
         model: { type: 'string' },
         effort: { type: 'string' },
+        speed: { type: 'string', enum: ['standard', 'priority', 'flex', 'fast'] },
         reviewTarget: { type: 'string', enum: ['uncommitted', 'base', 'commit', 'custom'] },
         baseBranch: { type: 'string' },
         commitSha: { type: 'string' },
@@ -232,6 +236,7 @@ const TOOLS = [
         prompt: { type: 'string' },
         model: { type: 'string' },
         effort: { type: 'string' },
+        speed: { type: 'string', enum: ['standard', 'priority', 'flex', 'fast'] },
       },
       required: ['workerId', 'prompt'],
     },
@@ -319,12 +324,13 @@ const TOOLS = [
   {
     name: 'app_save_prefs',
     title: 'Save Sidebar Preferences',
-    description: 'App-only tool: persist user-selected default model, effort, cwd, and auto-handoff mode from the sidebar.',
+    description: 'App-only tool: persist user-selected default model, effort, speed, cwd, and auto-handoff mode from the sidebar.',
     inputSchema: {
       type: 'object',
       properties: {
         defaultModel: { type: 'string' },
         defaultEffort: { type: 'string' },
+        defaultSpeed: { type: 'string', enum: ['standard', 'priority', 'flex', 'fast'] },
         defaultCwd: { type: 'string' },
         autoHandoff: { type: 'string', enum: ['cwd', 'all', 'sidebar', 'off'] },
       },
@@ -461,6 +467,7 @@ function handleToolCall(name, rawArgs = {}) {
         cwd: expectOptionalString(args, 'cwd'),
         model: expectOptionalString(args, 'model'),
         effort: expectOptionalString(args, 'effort'),
+        speed: expectOptionalString(args, 'speed'),
         sandbox: requestedSandbox,
         useWorktree,
         source: 'sidebar',
@@ -477,6 +484,7 @@ function handleToolCall(name, rawArgs = {}) {
         cwd: expectOptionalString(args, 'cwd'),
         model: expectOptionalString(args, 'model'),
         effort: expectOptionalString(args, 'effort'),
+        speed: expectOptionalString(args, 'speed'),
         reviewTarget: expectOptionalString(args, 'reviewTarget') || 'uncommitted',
         baseBranch: expectOptionalString(args, 'baseBranch') || '',
         commitSha: expectOptionalString(args, 'commitSha') || '',
@@ -500,6 +508,7 @@ function handleToolCall(name, rawArgs = {}) {
         prompt,
         model: expectOptionalString(args, 'model'),
         effort: expectOptionalString(args, 'effort'),
+        speed: expectOptionalString(args, 'speed'),
         source: 'sidebar',
       });
       return toolOk(`Replied to ${worker.id}`, {
@@ -563,6 +572,7 @@ function handleToolCall(name, rawArgs = {}) {
       const patch = {};
       if (args.defaultModel) patch.defaultModel = String(args.defaultModel);
       if (args.defaultEffort) patch.defaultEffort = String(args.defaultEffort);
+      if (args.defaultSpeed) patch.defaultSpeed = normalizeSpeed(args.defaultSpeed);
       if (args.defaultCwd) patch.defaultCwd = String(args.defaultCwd);
       if (
         args.autoHandoff === 'cwd' ||

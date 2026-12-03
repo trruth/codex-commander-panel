@@ -20,7 +20,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, extname, join, relative, resolve } from 'node:path';
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 
@@ -60,12 +60,21 @@ export const DEFAULT_REPORT_SCHEMA = join(
 );
 
 const DEFAULT_SCRATCH_DIR = join(homedir(), '.gemini', 'antigravity', 'scratch');
+const IS_WIN = process.platform === 'win32';
+const WINDOWS_SYSTEM_DIR = IS_WIN ? join(process.env.SystemRoot || 'C:\\Windows', 'System32') : '';
 const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg']);
 const ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write', 'danger-full-access']);
 const SIDEBAR_ALLOWED_SANDBOXES = new Set(['read-only', 'workspace-write']);
+const ALLOWED_SPEEDS = new Set(['standard', 'priority', 'flex']);
 const MAX_STDERR_BUF_CHARS = 16 * 1024;
 export const DEFAULT_MAX_LOG_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MAX_LOG_BACKUPS = 2;
+
+export function normalizeSpeed(value) {
+  const v = String(value || '').trim().toLowerCase();
+  if (v === 'fast') return 'priority';
+  return ALLOWED_SPEEDS.has(v) ? v : 'standard';
+}
 
 function tightenMode(targetPath, mode) {
   try {
@@ -100,18 +109,75 @@ function ensureDirs() {
   }
 }
 
+let cachedWinCodexBin = undefined;
+
+function resolveWindowsCodexPath(candidate) {
+  if (!candidate || !isAbsolute(candidate) || !existsSync(candidate)) return '';
+  const extension = extname(candidate).toLowerCase();
+  if (extension === '.exe') return candidate;
+  if (extension !== '.cmd' && extension !== '.bat') return '';
+  const binDir = dirname(candidate);
+  const modulesDir = basename(binDir).toLowerCase() === '.bin'
+    ? dirname(binDir)
+    : join(binDir, 'node_modules');
+  const launcher = join(modulesDir, '@openai', 'codex', 'bin', 'codex.js');
+  return existsSync(launcher) ? launcher : '';
+}
+
 export function resolveCodexBin() {
+  if (IS_WIN) {
+    const appData = process.env.APPDATA || '';
+    const localAppData = process.env.LOCALAPPDATA || '';
+    const candidates = [process.env.CODEX_BIN];
+    if (appData) {
+      candidates.push(join(appData, 'npm', 'codex.exe'));
+      candidates.push(join(appData, 'npm', 'codex.cmd'));
+    }
+    if (localAppData) {
+      candidates.push(join(localAppData, 'Programs', 'codex', 'codex.exe'));
+    }
+    candidates.push(join(homedir(), '.local', 'bin', 'codex.exe'));
+    candidates.push(join(homedir(), '.local', 'bin', 'codex.cmd'));
+    const installed = candidates.map(resolveWindowsCodexPath).find(Boolean);
+    if (installed) return installed;
+    if (cachedWinCodexBin !== undefined && (!cachedWinCodexBin || existsSync(cachedWinCodexBin))) {
+      return cachedWinCodexBin;
+    }
+    try {
+      const found = execFileSync(join(WINDOWS_SYSTEM_DIR, 'where.exe'), ['$PATH:codex'], {
+        cwd: WINDOWS_SYSTEM_DIR,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 2000,
+        windowsHide: true,
+      })
+        .split(/\r?\n/)
+        .map((s) => resolveWindowsCodexPath(s.trim()))
+        .filter(Boolean);
+      cachedWinCodexBin = found.find((p) => /\.exe$/i.test(p)) || found[0] || '';
+    } catch {
+      cachedWinCodexBin = '';
+    }
+    return cachedWinCodexBin;
+  }
   const candidates = [
     process.env.CODEX_BIN,
     join(homedir(), '.local', 'bin', 'codex'),
     '/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex',
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (existsSync(candidate)) {
-      return candidate;
-    }
+  ];
+  return candidates.find((candidate) => candidate && existsSync(candidate)) || 'codex';
+}
+
+function codexCommand(args) {
+  const bin = resolveCodexBin();
+  if (!bin) {
+    throw new Error('找不到 Codex CLI，请安装官方 npm 包或将 CODEX_BIN 指向 codex.exe');
   }
-  return 'codex';
+  // npm shims resolve to the package entry point so prompts remain literal process arguments.
+  if (IS_WIN && /\.js$/i.test(bin)) {
+    return { bin: process.execPath, args: [bin, ...args] };
+  }
+  return { bin, args };
 }
 
 export function isPidAlive(pid) {
@@ -576,7 +642,7 @@ export function collectWorkerArtifacts(worker) {
 
   const baseRoot = worker.worktreePath && existsSync(worker.worktreePath) ? worker.worktreePath : worker.cwd;
   for (const f of worker.changedFiles || []) {
-    const full = f.startsWith('/') ? f : baseRoot ? join(baseRoot, f) : f;
+    const full = !isAbsolute(f) && baseRoot ? join(baseRoot, f) : f;
     pushArtifact(full, isImageFile(full) ? 'image' : 'file', 'changed');
   }
 
@@ -607,7 +673,7 @@ export function collectWorkerArtifacts(worker) {
 
 function isPathInside(childPath, parentPath) {
   const rel = relative(parentPath, childPath);
-  return rel === '' || (!rel.startsWith('..') && !rel.startsWith('/'));
+  return !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`);
 }
 
 function getAuthorizedArtifactRoots(worker) {
@@ -700,6 +766,16 @@ export function getImagePreviewDataUri(filePath, workerId = null) {
   }
 
   ensureDirs();
+  const canUseSips = process.platform === 'darwin' && existsSync('/usr/bin/sips');
+  if (!canUseSips) {
+    if (st.size <= 1.2 * 1024 * 1024) {
+      return {
+        mimeType: fallbackMime,
+        dataUri: `data:${fallbackMime};base64,${readFileSync(abs).toString('base64')}`,
+      };
+    }
+    throw new Error('图片较大，当前系统不支持内置缩放，请点击「打开」查看原图');
+  }
   const absHash = createHash('sha256').update(abs).digest('hex').slice(0, 16);
   const cacheKey = `${absHash}-${Math.floor(st.mtimeMs)}.jpg`;
   const thumbPath = join(THUMBS_DIR, cacheKey);
@@ -937,25 +1013,37 @@ export function renameWorker(id, title) {
   return getWorker(id);
 }
 
-function terminateWorkerProcesses(worker) {
-  if (!worker) return;
-  if (isPidAlive(worker.daemonPid)) {
+function terminatePidCrossPlatform(pid, killGroup = false) {
+  if (!isPidAlive(pid)) return;
+  if (IS_WIN) {
+    const result = spawnSync(join(WINDOWS_SYSTEM_DIR, 'taskkill.exe'), ['/pid', String(pid), '/T', '/F'], {
+      stdio: 'ignore',
+      timeout: 4000,
+      windowsHide: true,
+    });
+    if (result.status === 0) return;
+  } else if (killGroup) {
     try {
-      process.kill(-worker.daemonPid, 'SIGTERM');
+      process.kill(-pid, 'SIGTERM');
+      return;
     } catch {
-      try {
-        process.kill(worker.daemonPid, 'SIGTERM');
-      } catch {
-        // ignore
-      }
+      // fall back to single pid
     }
   }
-  if (isPidAlive(worker.pid)) {
-    try {
-      process.kill(worker.pid, 'SIGTERM');
-    } catch {
-      // ignore
-    }
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    // ignore
+  }
+}
+
+function terminateWorkerProcesses(worker) {
+  if (!worker) return;
+  if (worker.daemonPid) {
+    terminatePidCrossPlatform(worker.daemonPid, true);
+  }
+  if (worker.pid) {
+    terminatePidCrossPlatform(worker.pid, false);
   }
 }
 
@@ -1204,10 +1292,11 @@ function scheduleAsyncLoginRefresh() {
   if (loginRefreshInFlight) return;
   loginRefreshInFlight = true;
   try {
+    const { bin, args } = codexCommand(['login', 'status']);
     execFile(
-      resolveCodexBin(),
-      ['login', 'status'],
-      { encoding: 'utf8', timeout: 4000 },
+      bin,
+      args,
+      { encoding: 'utf8', timeout: 4000, windowsHide: true },
       (err, stdout, stderr) => {
         loginRefreshInFlight = false;
         const exitCode = err && typeof err.code === 'number' ? err.code : err ? 1 : 0;
@@ -1233,10 +1322,12 @@ function readCachedLoginStatus(force = false) {
     return cachedLoginStatus;
   }
   try {
-    const res = spawnSync(resolveCodexBin(), ['login', 'status'], {
+    const { bin, args } = codexCommand(['login', 'status']);
+    const res = spawnSync(bin, args, {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: 3000,
+      windowsHide: true,
     });
     const parsed = parseLoginProbeResult(res.stdout, res.stderr, res.status, res.error);
     cachedLoginStatus = { ...parsed, checkedAt: now };
@@ -1255,19 +1346,30 @@ export function getCodexMeta({ workers = null, forceLoginCheck = false } = {}) {
   const prefs = loadPrefs();
   let defaultModel = prefs.defaultModel || 'gpt-6.2-sol';
   let defaultEffort = prefs.defaultEffort || 'high';
+  let defaultSpeed = prefs.defaultSpeed ? normalizeSpeed(prefs.defaultSpeed) : '';
 
   const configPath = join(codexHome, 'config.toml');
-  if (!prefs.defaultModel && existsSync(configPath)) {
+  if (existsSync(configPath)) {
     try {
       const toml = readFileSync(configPath, 'utf8');
-      const m = toml.match(/^\s*model\s*=\s*"([^"]+)"/m);
-      if (m) defaultModel = m[1];
-      const e = toml.match(/^\s*model_reasoning_effort\s*=\s*"([^"]+)"/m);
-      if (e) defaultEffort = e[1];
+      if (!prefs.defaultModel) {
+        const m = toml.match(/^\s*model\s*=\s*"([^"]+)"/m);
+        if (m) defaultModel = m[1];
+      }
+      if (!prefs.defaultEffort) {
+        const e = toml.match(/^\s*model_reasoning_effort\s*=\s*"([^"]+)"/m);
+        if (e) defaultEffort = e[1];
+      }
+      if (!defaultSpeed) {
+        const root = toml.split(/^[ \t]*\[/m, 1)[0];
+        const s = root.match(/^[ \t]*service_tier[ \t]*=[ \t]*(?:"([^"\r\n]+)"|'([^'\r\n]+)')/m);
+        if (s) defaultSpeed = normalizeSpeed(s[1] || s[2]);
+      }
     } catch {
       // ignore
     }
   }
+  if (!defaultSpeed) defaultSpeed = 'standard';
 
   let models = [];
   const cachePath = join(codexHome, 'models_cache.json');
@@ -1285,6 +1387,15 @@ export function getCodexMeta({ workers = null, forceLoginCheck = false } = {}) {
             effort: lvl.effort,
             description: lvl.description || '',
           })),
+          serviceTiers: Array.isArray(m.service_tiers)
+            ? m.service_tiers
+                .filter((t) => t && t.id)
+                .map((t) => ({
+                  id: String(t.id),
+                  name: String(t.name || t.id),
+                  description: String(t.description || ''),
+                }))
+            : [],
         }));
     } catch {
       // ignore
@@ -1303,6 +1414,7 @@ export function getCodexMeta({ workers = null, forceLoginCheck = false } = {}) {
           { effort: 'high', description: '复杂任务深度推理' },
           { effort: 'max', description: '最大推理深度' },
         ],
+        serviceTiers: [{ id: 'priority', name: 'Fast', description: '2x speed' }],
       },
     ];
   }
@@ -1346,6 +1458,7 @@ export function getCodexMeta({ workers = null, forceLoginCheck = false } = {}) {
     loginState: loginProbe.state,
     defaultModel,
     defaultEffort,
+    defaultSpeed,
     defaultCwd: [...workspaceSet][0] || homedir(),
     autoHandoff,
     workspaces: [...workspaceSet],
@@ -1373,12 +1486,16 @@ function buildCodexArgs({
   cwd,
   model,
   effort,
+  speed = '',
   sandbox = 'workspace-write',
   useWorktree = false,
   images = [],
   skipGitCheck = false,
   outputSchemaPath = '',
 }) {
+  const normalizedSpeed = normalizeSpeed(speed);
+  const serviceTier = normalizedSpeed === 'standard' ? 'default' : normalizedSpeed;
+  const serviceTierConfig = `service_tier="${serviceTier}"`;
   if (mode === 'review') {
     const args = ['exec', '-s', 'read-only'];
     if (cwd) args.push('-C', cwd);
@@ -1386,6 +1503,7 @@ function buildCodexArgs({
     if (skipGitCheck) args.push('--skip-git-repo-check');
     if (model) args.push('-m', model);
     if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
+    args.push('-c', serviceTierConfig);
 
     if (reviewTarget === 'base') {
       if (!baseBranch) throw new Error('reviewTarget=base 时必须提供 baseBranch');
@@ -1428,6 +1546,7 @@ function buildCodexArgs({
   if (useWorktree && !skipGitCheck) args.push('--worktree');
   if (model) args.push('-m', model);
   if (effort) args.push('-c', `model_reasoning_effort="${effort}"`);
+  args.push('-c', serviceTierConfig);
   if (outputSchemaPath) args.push('--output-schema', outputSchemaPath);
   for (const img of images) {
     if (img) args.push('-i', img);
@@ -1629,6 +1748,7 @@ export function prepareCodexJob({
   cwd,
   model,
   effort,
+  speed,
   sandbox,
   useWorktree,
   source = 'sidebar',
@@ -1664,7 +1784,9 @@ export function prepareCodexJob({
 
   const id = existing?.id || `w-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
   const rawCwd = cwd ? resolve(cwd) : '';
-  if (existing?.threadId && rawCwd && rawCwd !== resolve(existing.cwd) && rawCwd !== resolve(existing.worktreePath || '')) {
+  if (existing?.threadId && rawCwd && ![existing.cwd, existing.worktreePath].some(
+    (path) => path && normalizeDirForMatch(rawCwd) === normalizeDirForMatch(resolve(path))
+  )) {
     throw new Error(`已建立会话的 Worker (${existing.id}) 不可切换工作目录，请新建 Worker 执行其他目录任务。`);
   }
 
@@ -1681,6 +1803,7 @@ export function prepareCodexJob({
 
   const effectiveModel = model || existing?.model || meta.defaultModel;
   const effectiveEffort = effort || existing?.effort || meta.defaultEffort;
+  const effectiveSpeed = normalizeSpeed(speed || existing?.speed || meta.defaultSpeed);
   const effectiveSandbox = mode === 'review' ? 'read-only' : sandbox || existing?.sandbox || 'workspace-write';
   if (!ALLOWED_SANDBOXES.has(effectiveSandbox)) {
     throw new Error(`非法的沙盒模式: ${effectiveSandbox}`);
@@ -1719,6 +1842,7 @@ export function prepareCodexJob({
     cwd: effectiveCwd,
     model: effectiveModel,
     effort: effectiveEffort,
+    speed: effectiveSpeed,
     sandbox: effectiveSandbox,
     useWorktree: !threadId && effectiveWorktree,
     images,
@@ -1726,8 +1850,8 @@ export function prepareCodexJob({
     outputSchemaPath: mode === 'review' ? '' : outputSchemaPath,
   });
 
-  // 仅侧边栏主动操作时记忆用户全局偏好，避免 Gemini 后台临时调度污染默认配置
-  if (source === 'sidebar') {
+  // 新建侧栏会话记住模型和目录。响应速度仅通过显式设置保存。
+  if (source === 'sidebar' && mode !== 'review' && !existing) {
     savePrefs({
       defaultModel: effectiveModel,
       defaultEffort: effectiveEffort,
@@ -1798,6 +1922,7 @@ export function prepareCodexJob({
   worker.baseCommit = worker.baseCommit || baseCommit;
   worker.model = effectiveModel;
   worker.effort = effectiveEffort;
+  worker.speed = effectiveSpeed;
   worker.sandbox = effectiveSandbox;
   worker.useWorktree = effectiveWorktree;
   worker.turnId = turnId;
@@ -1845,7 +1970,9 @@ export function prepareCodexJob({
 }
 
 function shortTitleFromCwd(p) {
-  const segs = String(p || '').split('/').filter(Boolean);
+  const segs = String(p || '')
+    .split(/[\\/]+/)
+    .filter(Boolean);
   return segs[segs.length - 1] || 'repo';
 }
 
@@ -1912,15 +2039,24 @@ export function executeCodexJob(spec, { recordDaemonPid = false } = {}) {
     if (!existsSync(workerJsonPath(id))) return;
     logWriter.write(chunk);
   };
+  let command;
+  try {
+    command = codexCommand(args);
+  } catch (err) {
+    safeWriteLog(`${err.message}\n`);
+    recordDaemonStartupError(id, turnId, err.message);
+    return Promise.resolve(getWorker(id) || worker);
+  }
   safeWriteLog(
-    `\n=== [${now}] ${resolveCodexBin()} ${args.map((a) => JSON.stringify(a)).join(' ')} ===\n`
+    `\n=== [${now}] ${command.bin} ${command.args.map((a) => JSON.stringify(a)).join(' ')} ===\n`
   );
 
   const runDir = spawnCwd && existsSync(spawnCwd) ? spawnCwd : cwd;
-  const child = spawn(resolveCodexBin(), args, {
+  const child = spawn(command.bin, command.args, {
     cwd: runDir,
     env: { ...process.env },
     stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
   });
 
   worker.pid = child.pid || null;
@@ -2045,6 +2181,7 @@ export function spawnDetachedCodexJob(options) {
     cwd: spec.spawnCwd || spec.cwd,
     env: { ...process.env, CODEX_PANEL_DATA_DIR: DATA_DIR },
     detached: true,
+    windowsHide: true,
     stdio: 'ignore',
   });
   daemon.on('error', (err) => {
@@ -2070,9 +2207,11 @@ export function runCodexTurn(options) {
 }
 
 function normalizeDirForMatch(p) {
-  const raw = String(p || '').trim();
+  const path = String(p || '').trim();
+  const raw = IS_WIN ? path.replace(/\\/g, '/') : path;
   if (!raw) return '';
-  return raw.length > 1 ? raw.replace(/\/+$/, '') : raw;
+  const trimmed = raw.length > 1 ? raw.replace(/\/+$/, '') : raw;
+  return IS_WIN ? trimmed.toLowerCase() : trimmed;
 }
 
 function isSameProjectPath(a, b) {

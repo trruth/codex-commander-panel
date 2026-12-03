@@ -6,9 +6,16 @@ import {
 import { z } from 'zod';
 
 type AutoHandoffMode = 'cwd' | 'all' | 'sidebar' | 'off';
+type SpeedMode = 'standard' | 'priority' | 'flex';
 
 interface EffortOption {
   effort: string;
+  description: string;
+}
+
+interface ServiceTierOption {
+  id: string;
+  name: string;
   description: string;
 }
 
@@ -18,6 +25,7 @@ interface ModelInfo {
   description: string;
   defaultEffort: string;
   efforts: EffortOption[];
+  serviceTiers?: ServiceTierOption[];
 }
 
 interface CodexMeta {
@@ -25,6 +33,7 @@ interface CodexMeta {
   loginState?: 'logged_in' | 'logged_out' | 'checking';
   defaultModel: string;
   defaultEffort: string;
+  defaultSpeed?: SpeedMode;
   defaultCwd: string;
   autoHandoff?: AutoHandoffMode;
   workspaces: string[];
@@ -91,6 +100,7 @@ interface Worker {
   worktreeBranch?: string | null;
   model: string;
   effort: string;
+  speed?: SpeedMode;
   sandbox: string;
   useWorktree: boolean;
   threadId: string | null;
@@ -142,6 +152,7 @@ const ICONS = {
   chevronDown: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></svg>',
   sparkles: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>',
   wrench: '<svg class="icon sm" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
+  settings: '<svg class="icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
 };
 
 const app = new App({ name: 'Codex Commander', version: '1.3.0' }, {});
@@ -163,13 +174,18 @@ let state: PanelState = {
 let composingNew = false;
 let showConfigDrawer = false;
 let showUsageDrawer = false;
+let showDefaultsDrawer = false;
 let confirmResetUsage = false;
 let confirmResetTimer: number | null = null;
 let confirmDeleteWorkerId: string | null = null;
 let confirmDeleteTimer: number | null = null;
 let selectedModel = '';
 let selectedEffort = '';
+let selectedSpeed: SpeedMode = 'standard';
 let selectedCwd = '';
+let draftDefaultModel = '';
+let draftDefaultEffort = '';
+let draftDefaultSpeed: SpeedMode = 'standard';
 let selectedSandbox = 'workspace-write';
 let selectedWorktree = true;
 let showDiffDrawer = false;
@@ -651,9 +667,10 @@ function workerTurnKey(w: Worker): string {
 }
 
 function normalizeDirPath(p?: string): string {
-  const raw = String(p || '').trim();
+  const raw = String(p || '').trim().replace(/\\/g, '/');
   if (!raw) return '';
-  return raw.length > 1 ? raw.replace(/\/+$/, '') : raw;
+  const trimmed = raw.length > 1 ? raw.replace(/\/+$/, '') : raw;
+  return /^[A-Za-z]:/.test(trimmed) || trimmed.startsWith('//') ? trimmed.toLowerCase() : trimmed;
 }
 
 function effectiveProjectCwd(): string {
@@ -810,15 +827,113 @@ function detectWorkerTransitions(workers: Worker[]) {
 
 function shortPathName(p: string): string {
   if (!p) return '未设置目录';
-  const segs = p.split('/').filter(Boolean);
+  const segs = p.split(/[\\/]+/).filter(Boolean);
   return segs[segs.length - 1] || p;
 }
 
 function resolveWorkerFilePath(w: Worker, filePath: string): string {
   if (!filePath) return '';
-  if (filePath.startsWith('/')) return filePath;
-  const base = (w.worktreePath || w.cwd || '').replace(/\/+$/, '');
-  return base ? `${base}/${filePath.replace(/^\.\//, '')}` : filePath;
+  if (filePath.startsWith('/') || filePath.startsWith('\\\\') || /^[A-Za-z]:[\\/]/.test(filePath)) {
+    return filePath;
+  }
+  const base = (w.worktreePath || w.cwd || '').replace(/[\\/]+$/, '');
+  const sep = base.includes('\\') && !base.includes('/') ? '\\' : '/';
+  return base ? `${base}${sep}${filePath.replace(/^\.[\\/]/, '')}` : filePath;
+}
+
+function normalizeSpeedMode(v?: string | null, fallback: SpeedMode = 'standard'): SpeedMode {
+  const s = String(v || '').trim().toLowerCase();
+  if (s === 'fast' || s === 'priority') return 'priority';
+  if (s === 'flex') return 'flex';
+  if (s === 'standard') return 'standard';
+  return fallback;
+}
+
+function speedShortLabel(speed?: SpeedMode | string): string {
+  const s = normalizeSpeedMode(speed);
+  if (s === 'priority') return '极速';
+  if (s === 'flex') return '经济';
+  return '标准';
+}
+
+function getSpeedOptionsForModel(modelSlug: string): Array<{ id: SpeedMode; label: string; desc: string }> {
+  const found = state.meta.models.find((m) => m.slug === modelSlug);
+  const tiers = found?.serviceTiers || [];
+  const priorityTier = tiers.find((t) => t.id === 'priority' || t.id === 'fast');
+  const flexTier = tiers.find((t) => t.id === 'flex');
+  return [
+    { id: 'standard', label: '标准 (Standard)', desc: '默认均衡响应速度与额度消耗' },
+    {
+      id: 'priority',
+      label: '极速 (Fast)',
+      desc: priorityTier?.description || '极速档可用性取决于所选模型和账号',
+    },
+    {
+      id: 'flex',
+      label: '经济 (Flex)',
+      desc: flexTier?.description || '经济档可用性取决于所选模型和账号',
+    },
+  ];
+}
+
+function renderDefaultsDrawerHtml(): string {
+  if (!showDefaultsDrawer) return '';
+  const curModel = draftDefaultModel || state.meta.defaultModel || 'gpt-6.2-sol';
+  const efforts = getEffortsForModel(curModel);
+  const curEffort = efforts.some((e) => e.effort === draftDefaultEffort)
+    ? draftDefaultEffort
+    : efforts.some((e) => e.effort === state.meta.defaultEffort)
+    ? state.meta.defaultEffort
+    : efforts[0]?.effort || 'high';
+  const speedOpts = getSpeedOptionsForModel(curModel);
+  const curSpeed = draftDefaultSpeed;
+  const activeSpeedDesc = speedOpts.find((s) => s.id === curSpeed)?.desc || '';
+
+  const modelOptions = state.meta.models
+    .map(
+      (m) =>
+        `<option value="${esc(m.slug)}" ${m.slug === curModel ? 'selected' : ''}>${esc(m.displayName)}</option>`
+    )
+    .join('');
+  const effortOptions = efforts
+    .map(
+      (e) =>
+        `<option value="${esc(e.effort)}" ${e.effort === curEffort ? 'selected' : ''}>${esc(e.effort)}</option>`
+    )
+    .join('');
+  const speedOptions = speedOpts
+    .map(
+      (s) =>
+        `<option value="${esc(s.id)}" ${s.id === curSpeed ? 'selected' : ''}>${esc(s.label)}</option>`
+    )
+    .join('');
+
+  return `
+    <section class="defaults-drawer">
+      <div class="defaults-drawer-head">
+        <span>默认配置（新建会话 / 审查 / 自动调度生效）</span>
+        <button type="button" class="btn btn-xs btn-ghost" id="close-defaults-btn">收起</button>
+      </div>
+      <div class="controls-grid-3">
+        <div>
+          <label class="field-label" for="default-model-select">默认模型</label>
+          <select class="select" id="default-model-select">${modelOptions}</select>
+        </div>
+        <div>
+          <label class="field-label" for="default-effort-select">思考强度</label>
+          <select class="select" id="default-effort-select">${effortOptions}</select>
+        </div>
+        <div>
+          <label class="field-label" for="default-speed-select">响应速度</label>
+          <select class="select" id="default-speed-select">${speedOptions}</select>
+        </div>
+      </div>
+      <div class="defaults-drawer-foot">
+        <span class="hint">${esc(activeSpeedDesc)}</span>
+        <button type="button" class="btn btn-xs btn-primary" id="save-defaults-btn" data-tip="将上述模型、思考强度与响应速度保存为全局默认配置">保存默认配置</button>
+      </div>
+    </section>
+  `;
 }
 
 function formatCount(n?: number): string {
@@ -1008,12 +1123,19 @@ function activeWorker(): Worker | null {
   return state.workers.find((w) => w.id === state.activeWorkerId) || null;
 }
 
-function syncFormFromContext(force = false) {
+function syncFormFromContext(force = false, previousMeta = state.meta) {
   const w = activeWorker();
   const key = w ? w.id : 'NEW';
   if (!force && lastSyncedKey === key) {
-    if (!selectedModel) selectedModel = state.meta.defaultModel;
-    if (!selectedEffort) selectedEffort = state.meta.defaultEffort;
+    if (!selectedModel || (!w && selectedModel === previousMeta.defaultModel)) {
+      selectedModel = state.meta.defaultModel;
+    }
+    if (!selectedEffort || (!w && selectedEffort === previousMeta.defaultEffort)) {
+      selectedEffort = state.meta.defaultEffort;
+    }
+    if (!w?.speed && selectedSpeed === normalizeSpeedMode(previousMeta.defaultSpeed)) {
+      selectedSpeed = normalizeSpeedMode(state.meta.defaultSpeed);
+    }
     if (!selectedCwd) selectedCwd = state.meta.defaultCwd;
     return;
   }
@@ -1021,12 +1143,14 @@ function syncFormFromContext(force = false) {
   if (w) {
     selectedModel = w.model || state.meta.defaultModel;
     selectedEffort = w.effort || state.meta.defaultEffort;
+    selectedSpeed = normalizeSpeedMode(w.speed || state.meta.defaultSpeed, 'standard');
     selectedCwd = w.cwd || state.meta.defaultCwd;
     selectedSandbox = w.sandbox || 'workspace-write';
     selectedWorktree = Boolean(w.useWorktree);
   } else {
     selectedModel = state.meta.defaultModel;
     selectedEffort = state.meta.defaultEffort;
+    selectedSpeed = normalizeSpeedMode(state.meta.defaultSpeed, 'standard');
     selectedCwd = pinnedCwd || state.meta.defaultCwd;
     selectedSandbox = 'workspace-write';
     selectedWorktree = true;
@@ -1202,6 +1326,7 @@ async function refreshState(manual = false) {
         incoming.meta.workspaces.unshift(pinnedCwd);
       }
       const keepActive = state.activeWorkerId;
+      const previousMeta = state.meta;
       state = incoming;
       syncAutoHandoffFromMeta(state.meta);
       if (reqLogFor) {
@@ -1213,7 +1338,7 @@ async function refreshState(manual = false) {
         state.activeWorkerId = state.workers[0]?.id || null;
       }
       detectWorkerTransitions(state.workers);
-      syncFormFromContext(false);
+      syncFormFromContext(false, previousMeta);
       ensureTimers();
       const w = activeWorker();
       if (w?.artifacts?.length) {
@@ -1223,6 +1348,7 @@ async function refreshState(manual = false) {
         workers: state.workers,
         activeWorkerId: state.activeWorkerId,
         logTail: state.logTail || '',
+        defaults: [state.meta.defaultModel, state.meta.defaultEffort, state.meta.defaultSpeed],
       });
       if (manual || sig !== lastRenderedSignature) {
         lastRenderedSignature = sig;
@@ -1241,8 +1367,10 @@ async function refreshState(manual = false) {
 }
 
 function toFileUrl(filePath: string): string {
-  const normalized = filePath.startsWith('/') ? filePath : `/${filePath}`;
-  return `file://${encodeURI(normalized).replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
+  const slashPath = String(filePath || '').replace(/\\/g, '/');
+  const normalized = slashPath.startsWith('/') ? slashPath : `/${slashPath}`;
+  const scheme = normalized.startsWith('//') ? 'file:' : 'file://';
+  return `${scheme}${encodeURI(normalized).replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
 }
 
 async function openNativeFile(filePath: string) {
@@ -1307,6 +1435,7 @@ async function sendPromptToWorker(workerId: string, prompt: string) {
       prompt: prompt.trim(),
       model: selectedModel,
       effort: selectedEffort,
+      speed: selectedSpeed,
     });
     if (res?.isError) {
       showToast(res.content?.[0]?.text || '发送失败');
@@ -1360,6 +1489,7 @@ async function handleSubmitPrompt() {
         cwd: selectedCwd || undefined,
         model: selectedModel,
         effort: selectedEffort,
+        speed: selectedSpeed,
         sandbox: selectedSandbox,
         useWorktree: selectedWorktree,
       });
@@ -1393,6 +1523,7 @@ async function handleSubmitPrompt() {
         prompt,
         model: selectedModel,
         effort: selectedEffort,
+        speed: selectedSpeed,
       });
       if (res?.isError) {
         showToast(res.content?.[0]?.text || '发送失败');
@@ -1533,6 +1664,7 @@ function ensureAppSkeleton(root: HTMLElement) {
       <header class="topbar" id="slot-topbar"></header>
       <div class="slot-empty-hide" id="slot-progress"></div>
       <div class="worker-bar" id="slot-worker-bar"></div>
+      <div class="slot-empty-hide" id="slot-defaults-drawer"></div>
       <div class="slot-empty-hide" id="slot-usage-drawer"></div>
       <main class="main-body" id="main-scroll">
         <div class="main-slot-stack" id="slot-main-top"></div>
@@ -1690,6 +1822,14 @@ function render() {
     .map(
       (e) =>
         `<option value="${esc(e.effort)}" ${e.effort === selectedEffort ? 'selected' : ''}>${esc(e.effort)}</option>`
+    )
+    .join('');
+
+  const speedOptions = getSpeedOptionsForModel(selectedModel || state.meta.defaultModel);
+  const speedsOptionsHtml = speedOptions
+    .map(
+      (s) =>
+        `<option value="${esc(s.id)}" ${s.id === selectedSpeed ? 'selected' : ''}>${esc(s.label)}</option>`
     )
     .join('');
 
@@ -2061,6 +2201,7 @@ function render() {
           ? `<button type="button" class="btn btn-icon" id="clear-finished-btn" aria-label="清理已完成会话" data-tip="清理所有已完成或出错的会话（不影响历史 Token 用量统计）">${ICONS.trash}</button>`
           : ''
       }
+      <button type="button" class="btn btn-icon ${showDefaultsDrawer ? 'active' : ''}" id="toggle-defaults-btn" aria-label="默认模型与速度设置" data-tip="默认配置：设置新建会话的默认模型、思考强度与响应速度">${ICONS.settings}</button>
       <button type="button" class="btn btn-icon ${showUsageDrawer ? 'active' : ''}" id="toggle-usage-btn" aria-label="Token 用量统计" data-tip="查看今日、近 7 天及累计 Token 用量与按模型统计">${ICONS.chart}</button>
       <button type="button" class="btn btn-icon" id="start-review-btn" aria-label="只读代码审查" data-tip="发起只读对抗代码审查：检查当前未提交代码改动并指出潜在问题">${ICONS.shield}</button>
       <button type="button" class="btn btn-icon" id="refresh-btn" aria-label="刷新状态" data-tip="立即刷新所有 Codex 会话状态与最新日志">${ICONS.refresh}</button>
@@ -2081,6 +2222,7 @@ function render() {
     }
   `;
 
+  const defaultsDrawerHtml = renderDefaultsDrawerHtml();
   const usageDrawerHtml = renderUsageDrawerHtml();
 
   const autoHandoffTip =
@@ -2097,14 +2239,18 @@ function render() {
       showConfigDrawer
         ? `
       <div class="composer-settings-drawer">
-        <div class="controls-grid">
+        <div class="controls-grid-3">
           <div>
             <label class="field-label">模型</label>
             <select class="select" id="model-select">${modelsOptionsHtml}</select>
           </div>
           <div>
-            <label class="field-label">推理强度</label>
+            <label class="field-label">思考强度</label>
             <select class="select" id="effort-select">${effortsOptionsHtml}</select>
+          </div>
+          <div>
+            <label class="field-label" for="speed-select">响应速度</label>
+            <select class="select" id="speed-select">${speedsOptionsHtml}</select>
           </div>
         </div>
         <div class="controls-row">
@@ -2139,8 +2285,8 @@ function render() {
       }"></textarea>
       <div class="composer-toolbar">
         <div class="pill-group">
-          <button type="button" class="meta-pill" id="toggle-config-btn" data-tip="展开设置：切换 Codex 模型与推理强度">
-            ${ICONS.sliders} ${esc(selectedModel)} · ${esc(selectedEffort)}
+          <button type="button" class="meta-pill" id="toggle-config-btn" data-tip="展开设置：切换当前会话的 Codex 模型、思考强度与响应速度">
+            ${ICONS.sliders} ${esc(selectedModel)} · ${esc(selectedEffort)} · ${esc(speedShortLabel(selectedSpeed))}
           </button>
           <button type="button" class="meta-pill" id="toggle-config-cwd-btn" data-tip="点击修改项目工作目录（当前：${esc(selectedCwd || '未设置')}）">
             ${ICONS.folder} ${esc(shortPathName(selectedCwd))}
@@ -2184,6 +2330,7 @@ function render() {
   const topbarChanged = patchSlot('slot-topbar', topbarHtml);
   patchSlot('slot-progress', progressHtml);
   const workerBarChanged = patchSlot('slot-worker-bar', workerBarHtml);
+  const defaultsChanged = patchSlot('slot-defaults-drawer', defaultsDrawerHtml);
   const usageChanged = patchSlot('slot-usage-drawer', usageDrawerHtml);
   const mainTopChanged = patchSlot('slot-main-top', mainTopHtml);
   const chatChanged = patchSlot('slot-chat-list', chatListHtml);
@@ -2193,6 +2340,7 @@ function render() {
 
   if (topbarChanged) bindTopbarEvents();
   if (workerBarChanged) bindWorkerBarEvents();
+  if (defaultsChanged) bindDefaultsEvents();
   if (usageChanged) bindUsageEvents();
   if (mainTopChanged) bindMainTopEvents();
   if (chatChanged) bindChatEvents();
@@ -2316,8 +2464,19 @@ function bindArtifactActionButtons(container: ParentNode) {
 
 function bindTopbarEvents() {
   document.getElementById('refresh-btn')?.addEventListener('click', () => refreshState(true));
+  document.getElementById('toggle-defaults-btn')?.addEventListener('click', () => {
+    showDefaultsDrawer = !showDefaultsDrawer;
+    if (showDefaultsDrawer) {
+      showUsageDrawer = false;
+      draftDefaultModel = state.meta.defaultModel;
+      draftDefaultEffort = state.meta.defaultEffort;
+      draftDefaultSpeed = normalizeSpeedMode(state.meta.defaultSpeed, 'standard');
+    }
+    render();
+  });
   document.getElementById('toggle-usage-btn')?.addEventListener('click', () => {
     showUsageDrawer = !showUsageDrawer;
+    if (showUsageDrawer) showDefaultsDrawer = false;
     if (!showUsageDrawer) confirmResetUsage = false;
     render();
   });
@@ -2332,6 +2491,7 @@ function bindTopbarEvents() {
         cwd: targetCwd,
         model: selectedModel || state.meta.defaultModel,
         effort: selectedEffort || state.meta.defaultEffort,
+        speed: selectedSpeed || normalizeSpeedMode(state.meta.defaultSpeed, 'standard'),
         reviewTarget: 'uncommitted',
       });
       if (res?.isError) {
@@ -2458,6 +2618,63 @@ function bindWorkerBarEvents() {
         render();
       }
     });
+  });
+}
+
+function bindDefaultsEvents() {
+  document.getElementById('close-defaults-btn')?.addEventListener('click', () => {
+    showDefaultsDrawer = false;
+    render();
+  });
+
+  document.getElementById('default-model-select')?.addEventListener('change', (e) => {
+    draftDefaultModel = (e.target as HTMLSelectElement).value;
+    const efforts = getEffortsForModel(draftDefaultModel);
+    if (!efforts.some((x) => x.effort === draftDefaultEffort)) {
+      draftDefaultEffort = efforts[0]?.effort || 'high';
+    }
+    render();
+  });
+
+  document.getElementById('default-effort-select')?.addEventListener('change', (e) => {
+    draftDefaultEffort = (e.target as HTMLSelectElement).value;
+    render();
+  });
+
+  document.getElementById('default-speed-select')?.addEventListener('change', (e) => {
+    draftDefaultSpeed = normalizeSpeedMode((e.target as HTMLSelectElement).value, 'standard');
+    render();
+  });
+
+  document.getElementById('save-defaults-btn')?.addEventListener('click', async () => {
+    const nextModel = draftDefaultModel || state.meta.defaultModel;
+    const nextEffort = draftDefaultEffort || state.meta.defaultEffort;
+    const nextSpeed = normalizeSpeedMode(draftDefaultSpeed, 'standard');
+    const res = await callServer('app_save_prefs', {
+      defaultModel: nextModel,
+      defaultEffort: nextEffort,
+      defaultSpeed: nextSpeed,
+    });
+    if (res?.isError) {
+      showToast(res.content?.[0]?.text || '保存默认配置失败');
+      return;
+    }
+    if (res?.structuredContent?.state) {
+      stateGeneration += 1;
+      state = res.structuredContent.state;
+      syncAutoHandoffFromMeta(state.meta);
+    } else {
+      state.meta.defaultModel = nextModel;
+      state.meta.defaultEffort = nextEffort;
+      state.meta.defaultSpeed = nextSpeed;
+    }
+    // 同步应用到当前选择
+    selectedModel = nextModel;
+    selectedEffort = nextEffort;
+    selectedSpeed = nextSpeed;
+    showDefaultsDrawer = false;
+    showToast(`已保存默认配置：${nextModel} · ${nextEffort} · ${speedShortLabel(nextSpeed)}`);
+    render();
   });
 }
 
@@ -2729,6 +2946,12 @@ function bindComposerEvents() {
     render();
   });
 
+  document.getElementById('speed-select')?.addEventListener('change', (e) => {
+    selectedSpeed = normalizeSpeedMode((e.target as HTMLSelectElement).value, 'standard');
+    callServer('app_save_prefs', { defaultSpeed: selectedSpeed }).catch(() => {});
+    render();
+  });
+
   document.getElementById('cwd-input')?.addEventListener('change', (e) => {
     selectedCwd = (e.target as HTMLInputElement).value.trim();
     if (selectedCwd) {
@@ -2860,6 +3083,7 @@ app.ontoolresult = (result: any) => {
       workers: state.workers,
       activeWorkerId: state.activeWorkerId,
       logTail: state.logTail || '',
+      defaults: [state.meta.defaultModel, state.meta.defaultEffort, state.meta.defaultSpeed],
     });
     render();
     if (incoming.workers.some((w: any) => w._compacted)) {

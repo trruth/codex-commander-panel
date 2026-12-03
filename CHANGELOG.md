@@ -5,6 +5,17 @@ All notable changes to **Codex Commander Panel** will be documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-03
+
+### Added
+- **Global Codex defaults** for model, reasoning effort, and Standard, Fast, or Flex response speed. The panel inherits `service_tier` from Codex configuration until a speed is saved.
+- **Response speed in quick settings** with a toolbar label and service-tier forwarding for new sessions, replies, read-only reviews, and `dispatch.mjs --speed`. Fast and Flex availability depends on the selected model and account.
+- **Windows PowerShell installation** in the Chinese and English READMEs.
+
+### Fixed
+- **Windows process and path handling** with native Codex executable discovery, support for the npm launcher, process-tree cleanup on stop, and recognition of drive and network paths.
+- **Image previews on Windows and Linux** with inline fallback for raster images up to 1.2 MiB when `sips` is unavailable.
+
 ## [1.1.1] - 2026-12-03
 
 ### Fixed

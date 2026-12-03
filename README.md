@@ -45,6 +45,7 @@ flowchart LR
 
 ### 1. 前置条件
 - **Node.js** `>= 20.0.0`
+- 已安装 **Git**。
 - 已安装 **OpenAI Codex CLI** 并完成登录：
   ```bash
   codex login status
@@ -53,16 +54,22 @@ flowchart LR
 
 ### 2. 安装到 Antigravity 插件目录
 
+支持 **macOS / Linux / Windows** 全平台安装：
+
+**macOS / Linux（Terminal）**：
 ```bash
-git clone https://github.com/beichenzhu834-lang/codex-commander-panel.git \
+git clone https://github.com/trruth/codex-commander-panel.git \
   ~/.gemini/config/plugins/codex-panel
-```
-
-### 3. 安装运行时依赖（仅 1 个轻量依赖）
-
-```bash
 cd ~/.gemini/config/plugins/codex-panel
 npm ci --omit=dev
+```
+
+**Windows（PowerShell）**：
+```powershell
+$pluginDir = Join-Path $env:USERPROFILE '.gemini\config\plugins\codex-panel'
+git clone https://github.com/trruth/codex-commander-panel.git $pluginDir
+Set-Location -LiteralPath $pluginDir
+npm.cmd ci --omit=dev
 ```
 
 完成后重启或刷新 Antigravity 的 MCP 服务，即可在右侧辅助栏 `+` 菜单或左侧全局边栏看到 **Codex** 面板。
@@ -78,6 +85,7 @@ npm ci --omit=dev
 
 ### 1. 侧边栏直接使用
 - 点击右上角 **`+ 新建`** 开启独立 Worker，可在设置栏切换模型（自动读取 `~/.codex/models_cache.json` 与 `config.toml`）、推理强度、工作目录和 `worktree` 开关。
+- 点击齿轮打开 **默认配置**，可保存模型、思考强度和响应速度。未在面板保存速度时，默认读取 `~/.codex/config.toml` 的 `service_tier`。极速和经济档的可用性取决于模型与账号。
 - 点击顶部 **`审查`**，对当前 Git 仓库未提交改动启动只读 Code Review。
 - 点击顶部 **`用量`**，查看今日 / 近 7 天 / 累计及按模型分布的 Token 统计与缓存命中率。
 - 任务完成后，可点击 **`Diff`** / **`日志`** 排查改动，或点击 **`交给 Gemini`** 一键转交主对话验收。
@@ -91,6 +99,7 @@ node ~/.gemini/config/plugins/codex-panel/skills/codex-commander/scripts/dispatc
   --title "实现后端接口与测试" \
   --model "gpt-6.2-sol" \
   --effort "high" \
+  --speed "standard" \
   --worktree \
   --structured \
   --prompt "你的结构化任务指令"
@@ -126,7 +135,8 @@ codex-commander-panel/
 
 - **数据隔离与权限**：所有运行态状态、日志与用量账本默认保存在 `${PLUGIN_DATA}`（目录 `0700`、文件 `0600`），不会污染插件源码目录。
 - **产物访问边界**：预览与复制产物严格校验目标真实路径位于 Worker 的 `cwd`、`worktreePath` 或会话生成目录内，拒绝符号链接逃逸；侧边栏严格禁止以 `danger-full-access` 启动或续聊。
-- **平台兼容**：在 **macOS** 上大图预览会自动调用系统 `/usr/bin/sips` 生成缩略图；在 **Linux / Windows** 上会自动回退为 `<= 600 KiB` 原图直出，核心调度与面板功能均可正常使用。
+- **图片预览**：macOS 使用系统 `/usr/bin/sips` 生成缩略图。没有 `sips` 时，支持直接预览不超过 1.2 MiB 的位图，更大的图片可在系统查看器中打开。
+- **Windows 上的 Codex 启动**：支持官方 npm 安装的 `codex.cmd` 和原生 `codex.exe`。自定义安装可将 `CODEX_BIN` 设为原生 `codex.exe` 的完整路径。
 
 ---
 

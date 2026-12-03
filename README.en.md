@@ -45,6 +45,7 @@ The repository ships a pre-built `dist/app.html`, so you can run it immediately 
 
 ### 1. Prerequisites
 - **Node.js** `>= 20.0.0`
+- **Git**
 - **OpenAI Codex CLI** installed and authenticated:
   ```bash
   codex login status
@@ -53,19 +54,27 @@ The repository ships a pre-built `dist/app.html`, so you can run it immediately 
 
 ### 2. Clone into Antigravity's Plugins Directory
 
+**macOS / Linux (Terminal)**
+
 ```bash
-git clone https://github.com/beichenzhu834-lang/codex-commander-panel.git \
+git clone https://github.com/trruth/codex-commander-panel.git \
   ~/.gemini/config/plugins/codex-panel
-```
-
-### 3. Install Runtime Dependencies
-
-```bash
 cd ~/.gemini/config/plugins/codex-panel
 npm ci --omit=dev
 ```
 
+**Windows (PowerShell)**
+
+```powershell
+$pluginDir = Join-Path $env:USERPROFILE '.gemini\config\plugins\codex-panel'
+git clone https://github.com/trruth/codex-commander-panel.git $pluginDir
+Set-Location -LiteralPath $pluginDir
+npm.cmd ci --omit=dev
+```
+
 Reload MCP servers in Antigravity (or reopen the app), then open **Codex** from the side-pane `+` menu or left sidebar.
+
+Use the gear button to save the default model, reasoning effort, and response speed. The panel reads `service_tier` from `~/.codex/config.toml` until you save a speed preference. Fast and Flex availability depends on the model and account.
 
 > To edit the frontend (`ui/app.ts`, `ui/styles.css`), install dev dependencies and rebuild:
 > ```bash
@@ -84,6 +93,7 @@ node ~/.gemini/config/plugins/codex-panel/skills/codex-commander/scripts/dispatc
   --title "Implement API endpoints and tests" \
   --model "gpt-6.2-sol" \
   --effort "high" \
+  --speed "standard" \
   --worktree \
   --structured \
   --prompt "Your structured engineering prompt"
@@ -95,7 +105,8 @@ node ~/.gemini/config/plugins/codex-panel/skills/codex-commander/scripts/dispatc
 
 - **Private State Directory**: Runtime state, rotated logs, and usage ledgers are stored under `${PLUGIN_DATA}` (`0700` dirs / `0600` files), separate from the plugin source tree.
 - **Artifact Root Containment**: Preview and copy endpoints enforce canonical `realpath` containment inside each worker's `cwd`, `worktreePath`, or session `generated_images/<threadId>` directory and reject symlink escapes. Sidebar entrypoints strictly disallow `danger-full-access`.
-- **Platform Support**: On **macOS**, large image thumbnails use `/usr/bin/sips`; on **Linux / Windows**, previews gracefully fall back to direct inline data URIs for images `<= 600 KiB`.
+- **Image previews** use `/usr/bin/sips` for thumbnails on macOS. Without `sips`, the panel previews raster images up to 1.2 MiB inline. Larger images can open in the system viewer.
+- **Launching Codex on Windows** works with the official npm `codex.cmd` and native `codex.exe`. For a custom installation, set `CODEX_BIN` to the full path of the native `codex.exe`.
 
 ---
 

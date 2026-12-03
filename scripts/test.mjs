@@ -23,10 +23,10 @@ const dayMs = 86_400_000;
 let passed = 0;
 let failed = 0;
 
-function runNode(args, { cwd = repoRoot, input } = {}) {
+function runNode(args, { cwd = repoRoot, env = process.env, input } = {}) {
   const result = spawnSync(process.execPath, args, {
     cwd,
-    env: process.env,
+    env,
     input,
     encoding: 'utf8',
     timeout: 20_000,
@@ -87,6 +87,10 @@ try {
     '#!/bin/sh',
     'if [ "$1" = login ] && [ "$2" = status ]; then',
     '  echo "Logged in (test fixture)"',
+    '  exit 0',
+    'fi',
+    'if [ "$1" = exec ] && [ -n "$CODEX_PANEL_TEST_ARGS" ]; then',
+    '  printf "%s\n" "$@" > "$CODEX_PANEL_TEST_ARGS"',
     '  exit 0',
     'fi',
     'exit 99',
@@ -178,6 +182,71 @@ try {
     });
     assert.deepEqual(valid.args.slice(0, 4), ['exec', '-s', 'read-only', 'resume']);
     assert.deepEqual(valid.args.slice(-3), ['--', worker.threadId, options.prompt]);
+  });
+
+  await test('Service tiers from config, preferences, session settings and dispatch', ({ dir, workspace, runner }) => {
+    const config = join(dir, 'codex-home', 'config.toml');
+    mkdirSync(join(dir, 'codex-home'), { recursive: true });
+    writeFileSync(config, "service_tier = 'fast'\n[profiles.eco]\nservice_tier = \"flex\"\n");
+    const gitInit = spawnSync('git', ['init', '--quiet', workspace], { encoding: 'utf8' });
+    assert.equal(gitInit.status, 0, gitInit.stderr);
+
+    const assertTier = (job, expected) => {
+      assert.deepEqual(job.args.filter((arg) => arg.startsWith('service_tier=')), [
+        `service_tier="${expected}"`,
+      ]);
+    };
+    assertTier(runner.prepareCodexJob({ cwd: workspace, prompt: 'New session' }), 'priority');
+    assert.equal(runner.loadPrefs().defaultSpeed, undefined);
+    writeFileSync(config, '[profiles.eco]\nservice_tier = "flex"\n');
+    assert.equal(runner.getCodexMeta().defaultSpeed, 'standard');
+    runner.savePrefs({ defaultSpeed: 'flex' });
+    writeFileSync(config, 'service_tier = "priority"\n');
+    assertTier(runner.prepareCodexJob({ cwd: workspace, mode: 'review' }), 'flex');
+
+    const worker = saveWorker(runner, workspace, 'tier-resume', { threadId: 'bound-thread', speed: 'priority' });
+    const resumed = runner.prepareCodexJob({ workerId: worker.id, prompt: 'Continue', speed: 'standard' });
+    assert.ok(resumed.args.includes('resume'));
+    assertTier(resumed, 'default');
+    assert.equal(runner.loadPrefs().defaultSpeed, 'flex');
+
+    const receivedArgs = join(dir, 'dispatch-args.txt');
+    const output = runSuccessfulNode([
+      'skills/codex-commander/scripts/dispatch.mjs', '--cwd', workspace,
+      '--prompt', 'Dispatch with an explicit service tier', '--speed', 'fast',
+    ], { env: { ...process.env, CODEX_PANEL_TEST_ARGS: receivedArgs } });
+    assert.equal(JSON.parse(output).speed, 'priority');
+    assert.ok(readFileSync(receivedArgs, 'utf8').split('\n').includes('service_tier="priority"'));
+  });
+
+  await test('Windows npm launcher preserves literal Codex arguments', ({ dir, workspace }) => {
+    const npmBin = join(dir, 'npm with spaces');
+    const launcherDir = join(npmBin, 'node_modules', '@openai', 'codex', 'bin');
+    const shim = join(npmBin, 'codex.cmd');
+    const receivedArgs = join(dir, 'windows-launch-args.json');
+    mkdirSync(launcherDir, { recursive: true });
+    writeFileSync(shim, '@exit /b 99\r\n');
+    writeFileSync(join(launcherDir, 'codex.js'), [
+      'const args = process.argv.slice(2);',
+      'if (args[0] === "login") {',
+      '  console.log("Logged in (npm test fixture)");',
+      '} else {',
+      '  require("node:fs").writeFileSync(process.env.CODEX_PANEL_TEST_ARGS, JSON.stringify(args));',
+      '}',
+    ].join('\n'));
+    const prompt = '请保留 "A & B" 和 100% 的文本。\n第二行';
+    const output = runSuccessfulNode([
+      '--input-type=module', '--eval',
+      'Object.defineProperty(process, "platform", { value: "win32" });' +
+      'const runner = await import("./server/codex-runner.mjs");' +
+      'const {done} = runner.runCodexTurn({cwd: process.argv[1], prompt: process.argv[2], sandbox: "read-only"});' +
+      'console.log(JSON.stringify({ status: (await done).status, login: runner.getCodexMeta().loginState }));',
+      workspace, prompt,
+    ], { env: { ...process.env, CODEX_BIN: shim, CODEX_PANEL_TEST_ARGS: receivedArgs } });
+    assert.deepEqual(JSON.parse(output), { status: 'done', login: 'logged_in' });
+    const actual = JSON.parse(readFileSync(receivedArgs, 'utf8'));
+    assert.equal(actual.at(-1), prompt);
+    assert.ok(actual.includes('service_tier="default"'));
   });
 
   await test('Log rotation, multi-generation tail, and archive deletion', ({ workspace, runner }) => {
