@@ -5,6 +5,20 @@ All notable changes to **Codex Commander Panel** will be documented in this file
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-03
+
+### Added
+- **Auto-Handoff to Gemini (`autoHandoff`)**: Automatically notifies the Antigravity main conversation via `app.sendMessage` when a Codex worker transitions from `running` to `done` or `error`, with per-turn deduplication and a persistent mode toggle (`all` / `sidebar` / `off`).
+- **Live Progress & Unread Completion Indicators**: Animated top progress bar, running worker pill, per-tab spinners with live elapsed timers, unread completion badges (`✓` / `!`), live execution activity card, and completion banners.
+- **Structured Report Card & One-Click Fix**: Visualizes `--structured` JSON handoff reports (`summary`, `commandsRun`, clickable `modifiedFiles`, `blockers`) and offers a one-click fix action when checks fail.
+- **Execution Timeline & Collapsible Long Prompts**: Collapses lengthy Gemini dispatch prompts by default with expand/collapse controls and adds an expandable step-by-step execution timeline.
+- **Syntax-Highlighted Diff & Batch Handoff**: Colorized `+` / `-` / `@@` Git diff viewer, two-step accidental-close confirmation for active/unreviewed tabs, and a batch "Handoff All" button when multiple workers finish.
+
+### Changed
+- **Full UI Refresh**: Streamlined header chrome by moving model, effort, workspace, worktree, and auto-handoff controls into a compact bottom composer toolbar; replaced text button walls with unified linear SVG icons and neutral metadata badges.
+- **Faster Idle Polling & Markdown Upgrades**: Reduced idle polling interval from `6s` to `2.5s`, added auto-resizing composer input, and extended Markdown rendering with tables, ordered lists, horizontal rules, and safe links.
+- **Updated `codex-commander` Skill Guidelines**: Enforced `IsDaemon: false` + `NotificationTimeoutSeconds` on background dispatch and automatic takeover once parallel workers finish.
+
 ## [1.0.0] - 2026-12-01
 
 ### Added
