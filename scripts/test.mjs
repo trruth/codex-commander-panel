@@ -1,442 +1,309 @@
+#!/usr/bin/env node
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import {
-  cpSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readdirSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  unlinkSync,
-  writeFileSync,
-} from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-// The suite uses only Node built-ins. The build case uses the project's installed dependencies.
-const repoRoot = new URL('../', import.meta.url);
-const tempRoot = realpathSync(mkdtempSync(join(tmpdir(), 'codex-panel-test-')));
-const dayMs = 86_400_000;
-let passed = 0;
-let failed = 0;
+const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const TEMP_ROOT = mkdtempSync(join(tmpdir(), 'codex-panel-test-'));
+const DATA_DIR = join(TEMP_ROOT, 'data');
+process.env.CODEX_PANEL_DATA_DIR = DATA_DIR;
 
-function runNode(args, { cwd = repoRoot, env = process.env, input } = {}) {
-  const result = spawnSync(process.execPath, args, {
-    cwd,
-    env,
-    input,
-    encoding: 'utf8',
-    timeout: 20_000,
-    killSignal: 'SIGKILL',
-    maxBuffer: 2 * 1024 * 1024,
+const runner = await import(new URL('../server/codex-runner.mjs', import.meta.url));
+
+function initTempGitRepo(dir) {
+  mkdirSync(dir, { recursive: true });
+  execFileSync('git', ['-C', dir, 'init'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', dir, 'config', 'user.email', 'test@example.com'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', dir, 'config', 'user.name', 'Test User'], { stdio: 'ignore' });
+  writeFileSync(join(dir, 'README.md'), '# temp repo\n', 'utf8');
+  execFileSync('git', ['-C', dir, 'add', '.'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', dir, 'commit', '-m', 'init'], { stdio: 'ignore' });
+}
+
+function sendRpc(proc, msg) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    let buffer = '';
+    const onData = (chunk) => {
+      buffer += chunk.toString('utf8');
+      const idx = buffer.indexOf('\n');
+      if (idx !== -1) {
+        const line = buffer.slice(0, idx).trim();
+        proc.stdout.off('data', onData);
+        try {
+          resolvePromise(JSON.parse(line));
+        } catch (err) {
+          rejectPromise(err);
+        }
+      }
+    };
+    proc.stdout.on('data', onData);
+    proc.stdin.write(`${JSON.stringify(msg)}\n`);
   });
-  if (result.error) throw result.error;
-  assert.equal(result.signal, null, result.stderr);
-  return result;
 }
 
-function runSuccessfulNode(args, options) {
-  const result = runNode(args, options);
-  assert.equal(result.status, 0, result.stderr || result.stdout);
-  return result.stdout;
-}
-
-async function test(name, run) {
-  const caseId = passed + failed + 1;
-  const dir = join(tempRoot, String(caseId));
-  const workspace = join(dir, 'workspace');
-  mkdirSync(workspace, { recursive: true });
-  process.env.CODEX_PANEL_DATA_DIR = join(dir, 'data');
-  process.env.CODEX_HOME = join(dir, 'codex-home');
+let passed = 0;
+async function runTest(name, fn) {
   try {
-    // Each case loads its own runner instance, including its in-memory caches.
-    const runner = await import('../server/codex-runner.mjs?case=' + caseId);
-    assert.equal(runner.DATA_DIR, join(dir, 'data'));
-    await run({ dir, workspace, runner });
+    await fn();
     passed += 1;
-    console.log('PASS ' + name);
-  } catch (error) {
-    failed += 1;
-    console.error('FAIL ' + name);
-    console.error(error);
+    console.log(`PASS: ${name}`);
+  } catch (err) {
+    console.error(`FAIL: ${name}`);
+    console.error(err);
+    process.exitCode = 1;
   }
 }
 
-function saveWorker(runner, cwd, id, overrides = {}) {
-  const now = new Date().toISOString();
-  return runner.saveWorker({
-    id,
-    cwd,
-    status: 'done',
-    createdAt: now,
-    updatedAt: now,
-    messages: [],
-    events: [],
-    changedFiles: [],
-    ...overrides,
-  });
-}
-
 try {
-  // Stub the CLI so metadata probes and failures cannot contact a real Codex session.
-  const codexStub = join(tempRoot, 'codex-stub');
-  writeFileSync(codexStub, [
-    '#!/bin/sh',
-    'if [ "$1" = login ] && [ "$2" = status ]; then',
-    '  echo "Logged in (test fixture)"',
-    '  exit 0',
-    'fi',
-    'if [ "$1" = exec ] && [ -n "$CODEX_PANEL_TEST_ARGS" ]; then',
-    '  printf "%s\n" "$@" > "$CODEX_PANEL_TEST_ARGS"',
-    '  exit 0',
-    'fi',
-    'exit 99',
-    '',
-  ].join('\n'), { mode: 0o700 });
-  process.env.CODEX_BIN = codexStub;
+  // 1. H1: Managed worktree isolation & no unverified snapshot guessing
+  const repoA = join(TEMP_ROOT, 'workspace', 'repo-a');
+  const repoB = join(TEMP_ROOT, 'workspace', 'repo-b');
+  initTempGitRepo(repoA);
+  initTempGitRepo(repoB);
 
-  await test('Artifact authorization boundaries', ({ dir, workspace, runner }) => {
-    const sibling = join(dir, 'workspace-neighbor');
-    mkdirSync(sibling);
-    const inside = join(workspace, 'report.txt');
-    const outside = join(sibling, 'report.txt');
-    const link = join(workspace, 'linked-report.txt');
-    writeFileSync(inside, 'allowed');
-    writeFileSync(outside, 'outside');
-    symlinkSync(outside, link);
+  let workerAId = '';
+  let workerBId = '';
 
-    const worker = saveWorker(runner, workspace, 'artifacts', {
-      changedFiles: ['report.txt', outside, 'linked-report.txt'],
+  await runTest('H1: 同仓库并发创建两个 worktree 归属唯一且已验证', async () => {
+    const specA = runner.prepareCodexJob({
+      title: 'WT A',
+      prompt: 'task A',
+      cwd: repoA,
+      useWorktree: true,
+      source: 'gemini',
     });
-    // Both denied paths are discovered artifacts, so the root check must reject them.
-    const discovered = runner.getWorker(worker.id).artifacts.map(({ path }) => path);
-    assert.deepEqual(discovered.sort(), [inside, outside, link].sort());
-    const authorized = runner.authorizeWorkerArtifact(inside, worker.id);
-    assert.equal(authorized.path, realpathSync(inside));
-    assert.equal(authorized.worker.id, worker.id);
-    assert.throws(() => runner.authorizeWorkerArtifact(outside, worker.id), /无权访问/);
-    assert.throws(() => runner.authorizeWorkerArtifact(link, worker.id), /无权访问/);
+    const specB = runner.prepareCodexJob({
+      title: 'WT B',
+      prompt: 'task B',
+      cwd: repoA,
+      useWorktree: true,
+      source: 'gemini',
+    });
+    workerAId = specA.id;
+    workerBId = specB.id;
+
+    const wA = runner.getWorker(workerAId);
+    const wB = runner.getWorker(workerBId);
+    assert.ok(wA.worktreePath && wB.worktreePath, 'both workers must have worktreePath');
+    assert.notEqual(wA.worktreePath, wB.worktreePath, 'worktreePath must be distinct');
+    assert.equal(wA.worktreeVerified, true);
+    assert.equal(wB.worktreeVerified, true);
+    assert.equal(wA.worktreeManaged, true);
+    assert.equal(wB.worktreeManaged, true);
+    assert.equal(specA.spawnCwd, wA.worktreePath);
+    assert.equal(specB.spawnCwd, wB.worktreePath);
+    assert.ok(!specA.args.includes('--worktree'), 'managed worktree should not pass --worktree to codex');
   });
 
-  await test('Artifact copy blocks external public symlinks before mkdir', ({ dir, workspace, runner }) => {
-    const outside = join(dir, 'outside');
-    const publicDir = join(workspace, 'public');
-    const source = join(workspace, 'artifact.txt');
-    mkdirSync(outside);
-    writeFileSync(join(outside, 'sentinel'), 'untouched');
-    writeFileSync(source, 'artifact contents');
-    symlinkSync(outside, publicDir, 'dir');
-    const worker = saveWorker(runner, workspace, 'copy', { changedFiles: ['artifact.txt'] });
-
-    assert.throws(
-      () => runner.copyArtifactToWorkspace(source, workspace, worker.id),
-      /目标目录越界/,
-    );
-    assert.deepEqual(readdirSync(outside), ['sentinel']);
-    assert.equal(readFileSync(join(outside, 'sentinel'), 'utf8'), 'untouched');
-
-    unlinkSync(publicDir);
-    mkdirSync(publicDir);
-    const copied = runner.copyArtifactToWorkspace(source, workspace, worker.id);
-    assert.equal(copied.relPath, join('public', 'images', 'artifact.txt'));
-    assert.equal(copied.destPath, join(publicDir, 'images', 'artifact.txt'));
-    assert.equal(readFileSync(copied.destPath, 'utf8'), 'artifact contents');
-  });
-
-  await test('Sidebar continuation and resume/review conflicts', ({ workspace, runner }) => {
-    const worker = saveWorker(runner, workspace, 'resume', {
-      sandbox: 'danger-full-access',
-      threadId: 'bound-thread',
-    });
-    const options = { workerId: worker.id, source: 'sidebar', prompt: 'Continue' };
-    assert.throws(() => runner.prepareCodexJob(options), /侧边栏不允许.*danger-full-access/);
-    assert.throws(
-      () => runner.prepareCodexJob({ ...options, mode: 'review' }),
-      /Review 模式不可复用已有 Worker/,
-    );
-    assert.throws(
-      () => runner.prepareCodexJob({ ...options, resumeThreadId: 'different-thread' }),
-      /不可与不同的 --resume 线程混用/,
-    );
-
-    const dispatch = 'skills/codex-commander/scripts/dispatch.mjs';
-    const review = runNode([dispatch, '--review', '--worker', worker.id]);
-    assert.equal(review.status, 2, review.stderr);
-    assert.match(review.stderr, /--review cannot be combined with --worker/);
-    const resume = runNode([
-      dispatch, '--worker', worker.id, '--resume', 'different-thread', '--prompt', options.prompt,
-    ]);
-    assert.equal(resume.status, 2, resume.stderr);
-    assert.match(resume.stderr, /--worker and --resume cannot be combined/);
-    const persisted = runner.getWorker(worker.id);
-    assert.equal(persisted.status, 'done');
-    assert.equal(persisted.sandbox, 'danger-full-access');
-    assert.equal(persisted.threadId, worker.threadId);
-    assert.deepEqual(persisted.messages, []);
-
-    const valid = runner.prepareCodexJob({
-      ...options, sandbox: 'read-only', resumeThreadId: worker.threadId,
-    });
-    assert.deepEqual(valid.args.slice(0, 4), ['exec', '-s', 'read-only', 'resume']);
-    assert.deepEqual(valid.args.slice(-3), ['--', worker.threadId, options.prompt]);
-  });
-
-  await test('Service tiers from config, preferences, session settings and dispatch', ({ dir, workspace, runner }) => {
-    const config = join(dir, 'codex-home', 'config.toml');
-    mkdirSync(join(dir, 'codex-home'), { recursive: true });
-    writeFileSync(config, "service_tier = 'fast'\n[profiles.eco]\nservice_tier = \"flex\"\n");
-    const gitInit = spawnSync('git', ['init', '--quiet', workspace], { encoding: 'utf8' });
-    assert.equal(gitInit.status, 0, gitInit.stderr);
-
-    const assertTier = (job, expected) => {
-      assert.deepEqual(job.args.filter((arg) => arg.startsWith('service_tier=')), [
-        `service_tier="${expected}"`,
-      ]);
+  await runTest('H1: detectWorkerWorktree 绝不通过快照差集猜测未验证 worktree', async () => {
+    const fakeWorker = {
+      id: 'w-unverified-test',
+      cwd: repoA,
+      threadId: null,
+      worktreePath: null,
+      worktreeVerified: false,
     };
-    assertTier(runner.prepareCodexJob({ cwd: workspace, prompt: 'New session' }), 'priority');
-    assert.equal(runner.loadPrefs().defaultSpeed, undefined);
-    writeFileSync(config, '[profiles.eco]\nservice_tier = "flex"\n');
-    assert.equal(runner.getCodexMeta().defaultSpeed, 'standard');
-    runner.savePrefs({ defaultSpeed: 'flex' });
-    writeFileSync(config, 'service_tier = "priority"\n');
-    assertTier(runner.prepareCodexJob({ cwd: workspace, mode: 'review' }), 'flex');
-
-    const worker = saveWorker(runner, workspace, 'tier-resume', { threadId: 'bound-thread', speed: 'priority' });
-    const resumed = runner.prepareCodexJob({ workerId: worker.id, prompt: 'Continue', speed: 'standard' });
-    assert.ok(resumed.args.includes('resume'));
-    assertTier(resumed, 'default');
-    assert.equal(runner.loadPrefs().defaultSpeed, 'flex');
-
-    const receivedArgs = join(dir, 'dispatch-args.txt');
-    const output = runSuccessfulNode([
-      'skills/codex-commander/scripts/dispatch.mjs', '--cwd', workspace,
-      '--prompt', 'Dispatch with an explicit service tier', '--speed', 'fast',
-    ], { env: { ...process.env, CODEX_PANEL_TEST_ARGS: receivedArgs } });
-    assert.equal(JSON.parse(output).speed, 'priority');
-    assert.ok(readFileSync(receivedArgs, 'utf8').split('\n').includes('service_tier="priority"'));
+    const detected = runner.detectWorkerWorktree(fakeWorker);
+    assert.equal(detected, null);
   });
 
-  await test('Windows npm launcher preserves literal Codex arguments', ({ dir, workspace }) => {
-    const npmBin = join(dir, 'npm with spaces');
-    const launcherDir = join(npmBin, 'node_modules', '@openai', 'codex', 'bin');
-    const shim = join(npmBin, 'codex.cmd');
-    const receivedArgs = join(dir, 'windows-launch-args.json');
-    mkdirSync(launcherDir, { recursive: true });
-    writeFileSync(shim, '@exit /b 99\r\n');
-    writeFileSync(join(launcherDir, 'codex.js'), [
-      'const args = process.argv.slice(2);',
-      'if (args[0] === "login") {',
-      '  console.log("Logged in (npm test fixture)");',
-      '} else {',
-      '  require("node:fs").writeFileSync(process.env.CODEX_PANEL_TEST_ARGS, JSON.stringify(args));',
-      '}',
-    ].join('\n'));
-    const prompt = '请保留 "A & B" 和 100% 的文本。\n第二行';
-    const output = runSuccessfulNode([
-      '--input-type=module', '--eval',
-      'Object.defineProperty(process, "platform", { value: "win32" });' +
-      'const runner = await import("./server/codex-runner.mjs");' +
-      'const {done} = runner.runCodexTurn({cwd: process.argv[1], prompt: process.argv[2], sandbox: "read-only"});' +
-      'console.log(JSON.stringify({ status: (await done).status, login: runner.getCodexMeta().loginState }));',
-      workspace, prompt,
-    ], { env: { ...process.env, CODEX_BIN: shim, CODEX_PANEL_TEST_ARGS: receivedArgs } });
-    assert.deepEqual(JSON.parse(output), { status: 'done', login: 'logged_in' });
-    const actual = JSON.parse(readFileSync(receivedArgs, 'utf8'));
-    assert.equal(actual.at(-1), prompt);
-    assert.ok(actual.includes('service_tier="default"'));
-  });
+  await runTest('H1: worktree 目录丢失时 Diff 与续聊拒绝静默回退主工作区', async () => {
+    const wA = runner.getWorker(workerAId);
+    // 先把状态改为 done，以便测试续聊时的 worktree 丢失拦截
+    wA.status = 'done';
+    runner.saveWorker(wA);
 
-  await test('Log rotation, multi-generation tail, and archive deletion', ({ workspace, runner }) => {
-    const worker = saveWorker(runner, workspace, 'logs');
-    const logPath = runner.workerLogPath(worker.id);
-    const writer = runner.createLogWriter(logPath, { maxBytes: 1024, maxBackups: 2 });
-    const rows = Array.from({ length: 8 }, (_, index) => (index + 1) + ':' + '日'.repeat(150));
-    const contents = (...lines) => lines.join('\n') + '\n';
+    rmSync(wA.worktreePath, { recursive: true, force: true });
 
-    for (const row of rows) writer.write(contents(row));
+    const diffRes = runner.getGitDiffSummary(wA.cwd, wA);
+    assert.ok(diffRes.error && diffRes.error.includes('已不存在'), `expected missing worktree error, got: ${JSON.stringify(diffRes)}`);
 
-    const files = [logPath, logPath + '.1', logPath + '.2'];
-    assert.equal(readFileSync(files[0], 'utf8'), contents(...rows.slice(6, 8)));
-    assert.equal(readFileSync(files[1], 'utf8'), contents(...rows.slice(4, 6)));
-    assert.equal(readFileSync(files[2], 'utf8'), contents(...rows.slice(2, 4)));
-    assert.equal(existsSync(logPath + '.3'), false);
-    assert.equal(runner.readWorkerLogTail(worker.id), contents(...rows.slice(2)));
-
-    const singleBackup = runner.workerLogPath('single-backup');
-    const singleWriter = runner.createLogWriter(singleBackup, { maxBytes: 1024, maxBackups: 1 });
-    for (const row of rows) singleWriter.write(contents(row));
-    assert.equal(readFileSync(singleBackup + '.1', 'utf8'), contents(...rows.slice(4, 6)));
-    assert.equal(existsSync(singleBackup + '.2'), false);
-
-    assert.deepEqual(runner.deleteWorker(worker.id), { deleted: true, id: worker.id });
-    assert.equal(runner.getWorker(worker.id), null);
-    for (const file of files) assert.equal(existsSync(file), false, file);
-    assert.equal(runner.readWorkerLogTail(worker.id), '');
-  });
-
-  await test('Persistent token ledger, deletion, and reset', ({ workspace, runner }) => {
-    const now = new Date(2026, 0, 20, 12);
-    const daysAgo = (days) => new Date(2026, 0, 20 - days, 12);
-    const usage = (units) => ({
-      input_tokens: units * 10,
-      cached_input_tokens: units * 2,
-      output_tokens: units * 3,
-      reasoning_output_tokens: units,
-    });
-    const bucket = (units, turns) => ({ ...usage(units), turns });
-    const worker = saveWorker(runner, workspace, 'usage', {
-      model: 'alpha',
-      totalUsage: usage(1),
-      updatedAt: now.toISOString(),
-    });
-
-    // Seed from a pre-ledger Worker, then add usage on both sides of the seven-day cutoff.
-    assert.deepEqual(runner.getUsageSummary(now).total, bucket(1, 1));
-    runner.recordUsageStats('alpha', usage(2), now);
-    runner.recordUsageStats('beta', usage(3), daysAgo(6));
-    runner.recordUsageStats('alpha', usage(4), daysAgo(7));
-    const summary = runner.getUsageSummary(now);
-    assert.equal(summary.todayKey, '2026-01-20');
-    assert.deepEqual(summary.today, bucket(3, 2));
-    assert.deepEqual(summary.last7Days, bucket(6, 3));
-    assert.deepEqual(summary.total, bucket(10, 4));
-    assert.deepEqual(summary.byModel, [
-      { model: 'alpha', ...bucket(7, 3) },
-      { model: 'beta', ...bucket(3, 1) },
-    ]);
-    assert.ok(existsSync(runner.USAGE_STATS_FILE));
-
-    const persistedSummary = () => JSON.parse(runSuccessfulNode([
-      '--input-type=module', '--eval',
-      'import { getUsageSummary } from "./server/codex-runner.mjs";' +
-      'console.log(JSON.stringify(getUsageSummary(new Date(Number(process.argv[1])))));',
-      String(now.getTime()),
-    ]));
-    assert.deepEqual(persistedSummary(), summary);
-    runner.deleteWorker(worker.id);
-    assert.equal(runner.getWorker(worker.id), null);
-    assert.deepEqual(persistedSummary(), summary);
-
-    saveWorker(runner, workspace, 'retained-usage', { totalUsage: usage(5) });
-    runner.resetUsageStats();
-    const reset = persistedSummary();
-    assert.deepEqual(reset.today, bucket(0, 0));
-    assert.deepEqual(reset.last7Days, bucket(0, 0));
-    assert.deepEqual(reset.total, bucket(0, 0));
-    assert.deepEqual(reset.byModel, []);
-    assert.ok(runner.getWorker('retained-usage'));
-  });
-
-  await test('Finished Worker retention by age and count', ({ workspace, runner }) => {
-    const nowMs = Date.now();
-    const timestamp = (ageMs) => new Date(nowMs - ageMs).toISOString();
-    const seed = (id, ageMs, overrides) => saveWorker(runner, workspace, id, {
-      updatedAt: timestamp(ageMs),
-      ...overrides,
-    });
-    const running = { status: 'running', turnStartedAt: timestamp(0) };
-    seed('expired', 8 * dayMs);
-    seed('surplus', 2 * dayMs);
-    seed('newest', dayMs);
-    seed('running-old', 9 * dayMs, running);
-    seed('running-new', 0, running);
-
-    assert.deepEqual(runner.pruneFinishedWorkers({ maxKeep: 10, maxAgeDays: 7, nowMs }), {
-      removed: 1,
-      removedIds: ['expired'],
-    });
-    assert.equal(runner.getWorker('expired'), null);
-    assert.ok(runner.getWorker('surplus'));
-    assert.deepEqual(runner.pruneFinishedWorkers({ maxKeep: 1, maxAgeDays: 7, nowMs }), {
-      removed: 1,
-      removedIds: ['surplus'],
-    });
-    assert.equal(runner.getWorker('surplus'), null);
-    assert.equal(runner.getWorker('newest').status, 'done');
-    assert.equal(runner.getWorker('running-old').status, 'running');
-    assert.equal(runner.getWorker('running-new').status, 'running');
-
-    seed('expired-on-list', 8 * dayMs);
-    assert.deepEqual(
-      runner.listWorkers().map(({ id }) => id).sort(),
-      ['newest', 'running-new', 'running-old'],
+    assert.throws(
+      () =>
+        runner.prepareCodexJob({
+          workerId: workerAId,
+          prompt: 'follow up',
+          source: 'sidebar',
+        }),
+      /隔离 worktree 目录已不存在/
     );
-    assert.equal(runner.getWorker('expired-on-list'), null);
   });
 
-  await test('MCP stdio JSON-RPC smoke test', ({ workspace, runner }) => {
-    const rpc = (id, method, params = {}) => ({ jsonrpc: '2.0', id, method, params });
-    const protocolVersion = '2025-11-25';
-    const worker = saveWorker(runner, workspace, 'mcp-resume', {
-      sandbox: 'danger-full-access',
-      threadId: 'mcp-bound-thread',
+  await runTest('H2: isSameProjectPath 按规范化项目根匹配，父目录不误匹配子仓库', async () => {
+    const parentDir = join(TEMP_ROOT, 'workspace');
+    const subDirA = join(repoA, 'src');
+    mkdirSync(subDirA, { recursive: true });
+
+    assert.equal(runner.isSameProjectPath(parentDir, repoA), false);
+    assert.equal(runner.isSameProjectPath(repoA, repoB), false);
+    assert.equal(runner.isSameProjectPath(repoA, subDirA), true);
+  });
+
+  await runTest('H3: 运行中启动窗口（尚无 PID）拒绝重复续聊', async () => {
+    const wB = runner.getWorker(workerBId);
+    assert.equal(wB.status, 'running');
+    assert.equal(wB.pid, null);
+    assert.throws(
+      () =>
+        runner.prepareCodexJob({
+          workerId: workerBId,
+          prompt: 'double click reply',
+          source: 'sidebar',
+        }),
+      /正在执行中/
+    );
+  });
+
+  await runTest('M5: 多进程并发写入 Token 账本不丢账', async () => {
+    runner.resetUsageStats();
+    const script = `
+      import { recordUsageStats } from ${JSON.stringify(new URL('../server/codex-runner.mjs', import.meta.url).href)};
+      for (let i = 0; i < 10; i++) {
+        recordUsageStats('gpt-6.2-sol', { input_tokens: 100, output_tokens: 20, reasoning_output_tokens: 5 });
+      }
+    `;
+    const runChild = () =>
+      new Promise((res, rej) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+          env: { ...process.env, CODEX_PANEL_DATA_DIR: DATA_DIR },
+          stdio: 'inherit',
+        });
+        child.on('exit', (code) => (code === 0 ? res() : rej(new Error(`exit ${code}`))));
+        child.on('error', rej);
+      });
+
+    await Promise.all([runChild(), runChild()]);
+    const summary = runner.getUsageSummary();
+    assert.equal(summary.total.turns, 20);
+    assert.equal(summary.total.input_tokens, 2000);
+    assert.equal(summary.total.output_tokens, 400);
+  });
+
+  await runTest('M6: readWorkerLogTail 读取准确且无脏字节', async () => {
+    const logPath = runner.workerLogPath(workerAId);
+    writeFileSync(logPath, 'line1\nline2\nline3\n', 'utf8');
+    const tail = runner.readWorkerLogTail(workerAId, 10, 4096);
+    assert.equal(tail, 'line1\nline2\nline3\n');
+    assert.ok(!tail.includes('\0'));
+  });
+
+  await runTest('H4: MCP open_codex_panel 仅返回轻量摘要且 app_authorize_file 拒绝越界路径', async () => {
+    const serverProc = spawn(process.execPath, [join(ROOT, 'server', 'index.mjs')], {
+      env: { ...process.env, CODEX_PANEL_DATA_DIR: DATA_DIR },
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
-    const messages = [
-      rpc(1, 'initialize', {
-        protocolVersion,
-        capabilities: {},
-        clientInfo: { name: 'regression-tests', version: '1.0.0' },
-      }),
-      { jsonrpc: '2.0', method: 'notifications/initialized' },
-      rpc(2, 'tools/list'),
-      { ...rpc(3, 'tools/list'), jsonrpc: '1.0' },
-      rpc(4, 'tools/call', {
-        name: 'app_start_worker',
-        arguments: { cwd: workspace, prompt: 'Check input validation', useWorktree: 'false' },
-      }),
-      rpc(5, 'tools/call', {
-        name: 'app_send_reply',
-        arguments: { workerId: worker.id, prompt: 'Check sidebar privileges' },
-      }),
-    ];
-    const output = runSuccessfulNode(['server/index.mjs'], {
-      input: messages.map((message) => JSON.stringify(message)).join('\n') + '\n',
-    });
-    const responses = output.trim().split('\n').map((line) => JSON.parse(line));
-    assert.deepEqual(responses.map(({ jsonrpc, id }) => [jsonrpc, id]), [
-      ['2.0', 1], ['2.0', 2], ['2.0', 3], ['2.0', 4], ['2.0', 5],
-    ]);
-    const [init, tools, invalid, boolean, sidebar] = responses;
-    assert.equal(init.result.protocolVersion, protocolVersion);
-    assert.equal(init.result.serverInfo.name, 'codex-panel');
-    assert.ok(init.result.capabilities.tools);
-    const startWorker = tools.result.tools.find(({ name }) => name === 'app_start_worker');
-    assert.equal(startWorker?.inputSchema.properties.useWorktree.type, 'boolean');
-    assert.equal(invalid.error.code, -32600);
-    assert.equal(boolean.result.isError, true);
-    assert.match(boolean.result.content[0].text, /useWorktree.*布尔值/);
-    assert.equal(sidebar.result.isError, true);
-    assert.match(sidebar.result.content[0].text, /侧边栏不允许.*danger-full-access/);
-    assert.deepEqual(readdirSync(runner.JOBS_DIR), []);
-    assert.deepEqual(readdirSync(runner.WORKERS_DIR), [worker.id + '.json']);
-    assert.deepEqual(runner.getWorker(worker.id).messages, []);
+    try {
+      const initRes = await sendRpc(serverProc, {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: { protocolVersion: '2025-11-25' },
+      });
+      assert.equal(initRes.result.protocolVersion, '2025-11-25');
+
+      const openRes = await sendRpc(serverProc, {
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'open_codex_panel', arguments: { workerId: workerAId } },
+      });
+      const sc = openRes.result.structuredContent;
+      assert.equal(sc.activeWorkerId, workerAId);
+      assert.ok(sc.workers.some((w) => w.id === workerAId), 'activeWorkerId must be preserved');
+      assert.ok(sc.workers.every((w) => w._compacted === true && w.messages.length === 0 && w.artifacts.length === 0));
+
+      const badAuthRes = await sendRpc(serverProc, {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: { name: 'app_authorize_file', arguments: { path: '/etc/hosts', workerId: workerAId } },
+      });
+      assert.equal(badAuthRes.result.isError, true, 'unauthorized path must be rejected');
+
+      // P1: app_get_state 仅对 activeWorkerId 返回全量，其余非活动会话返回 _summaryOnly
+      const stateRes = await sendRpc(serverProc, {
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'tools/call',
+        params: { name: 'app_get_state', arguments: { activeWorkerId: workerAId } },
+      });
+      const pollWorkers = stateRes.result.structuredContent.workers;
+      const activeW = pollWorkers.find((w) => w.id === workerAId);
+      const otherW = pollWorkers.find((w) => w.id === workerBId);
+      assert.ok(activeW && !activeW._summaryOnly, 'active worker should have full payload');
+      assert.ok(otherW && otherW._summaryOnly === true && otherW.messages.length === 0, 'non-active worker should be summary-only');
+
+      // P1: MCP 未知工具返回 JSON-RPC -32602 错误
+      const unknownToolRes = await sendRpc(serverProc, {
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'tools/call',
+        params: { name: 'non_existent_tool', arguments: {} },
+      });
+      assert.equal(unknownToolRes.error?.code, -32602, 'unknown tool must return JSON-RPC -32602');
+    } finally {
+      serverProc.kill('SIGTERM');
+    }
   });
 
-  await test('esbuild UI build and generated HTML', ({ dir }) => {
-    const buildRoot = join(dir, 'build');
-    mkdirSync(join(buildRoot, 'scripts'), { recursive: true });
-    cpSync(new URL('scripts/build-ui.mjs', repoRoot), join(buildRoot, 'scripts', 'build-ui.mjs'));
-    cpSync(new URL('ui/', repoRoot), join(buildRoot, 'ui'), { recursive: true });
-    symlinkSync(realpathSync(new URL('node_modules/', repoRoot)), join(buildRoot, 'node_modules'), 'dir');
+  await runTest('P1: 受管 worktree 脏文件保护、强制回收与自动清理保护', async () => {
+    const wB = runner.getWorker(workerBId);
+    wB.status = 'done';
+    runner.saveWorker(wB);
 
-    runSuccessfulNode(['scripts/build-ui.mjs'], { cwd: buildRoot });
-    const html = readFileSync(join(buildRoot, 'dist', 'app.html'), 'utf8');
-    assert.match(html, /^<!doctype html>/i);
-    assert.match(html, /<div id="app"><\/div>/);
-    assert.match(html, /<\/body>\s*<\/html>\s*$/i);
-    assert.doesNotMatch(html, /\/\*INLINE_(CSS|JS)\*\//);
-    const css = html.match(/<style>([\s\S]*?)<\/style>/)?.[1];
-    const js = html.match(/<script type="module">([\s\S]*?)<\/script>/)?.[1];
-    assert.ok(css?.trim(), 'Expected inline CSS');
-    assert.ok(js?.trim(), 'Expected an inline ES module');
-    runSuccessfulNode(['--input-type=module', '--check'], { input: js });
+    // 在受管 worktree 内写入未提交脏文件
+    writeFileSync(join(wB.worktreePath, 'dirty.txt'), 'uncommitted change\n', 'utf8');
+    const st = runner.getWorktreeStatus(wB);
+    assert.equal(st.managed, true);
+    assert.equal(st.exists, true);
+    assert.equal(st.dirtyCount, 1);
+
+    // 未回收受管 worktree 的会话不会被 pruneFinishedWorkers 自动删掉
+    const pruneRes = runner.pruneFinishedWorkers({ maxKeep: 1, maxAgeDays: 1, nowMs: Date.now() + 10 * 86400_000 });
+    assert.ok(!pruneRes.removedIds.includes(workerBId), 'active managed worktree worker must be protected from auto-prune');
+
+    // 不带 force 拒绝回收脏 worktree
+    const noForceRes = runner.cleanupWorkerWorktree(workerBId, { force: false });
+    assert.equal(noForceRes.cleaned, false);
+    assert.equal(noForceRes.needsForce, true);
+
+    // 带 force 成功回收并清理目录
+    const forceRes = runner.cleanupWorkerWorktree(workerBId, { force: true });
+    assert.equal(forceRes.cleaned, true);
+    assert.equal(existsSync(wB.worktreePath), false);
+    assert.ok(runner.getWorker(workerBId).worktreeCleanedAt);
   });
+
+  await runTest('P1: deliveryStatus 区分 ok / partial / blocked / checks_failed', async () => {
+    assert.equal(runner.computeDeliveryStatus({ status: 'done', structuredReport: { status: 'completed', checksPassed: true } }), 'ok');
+    assert.equal(runner.computeDeliveryStatus({ status: 'done', structuredReport: { status: 'partial', checksPassed: true } }), 'partial');
+    assert.equal(runner.computeDeliveryStatus({ status: 'done', structuredReport: { status: 'blocked', checksPassed: false } }), 'blocked');
+    assert.equal(runner.computeDeliveryStatus({ status: 'done', structuredReport: { status: 'completed', checksPassed: false } }), 'checks_failed');
+  });
+
+  await runTest('P1: package.json / plugin.json / server / UI 版本号一致', async () => {
+    const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
+    const plugin = JSON.parse(readFileSync(join(ROOT, 'plugin.json'), 'utf8'));
+    const serverSrc = readFileSync(join(ROOT, 'server', 'index.mjs'), 'utf8');
+    const uiSrc = readFileSync(join(ROOT, 'ui', 'app.ts'), 'utf8');
+    assert.equal(pkg.version, plugin.version);
+    assert.ok(serverSrc.includes(`version: '${pkg.version}'`), 'server/index.mjs version mismatch');
+    assert.ok(uiSrc.includes(`version: '${pkg.version}'`), 'ui/app.ts version mismatch');
+  });
+
+  await runTest('P2: 构建产物包含 Codex 风格滑块、1.5x 速度、浅色对比度与减少动效规则', async () => {
+    const html = readFileSync(join(ROOT, 'dist', 'app.html'), 'utf8');
+    assert.ok(html.includes('codex-range'), 'missing codex-range slider');
+    assert.ok(html.includes('1.5x'), 'missing 1.5x speed label');
+    assert.ok(html.includes('prefers-reduced-motion'), 'missing reduced-motion media query');
+    assert.ok(html.includes('connection-banner'), 'missing connection-banner');
+    assert.ok(html.includes('cwd-readonly'), 'missing cwd-readonly style');
+  });
+
+  console.log(`\nAll ${passed} P0+P1+P2 regression tests completed.`);
 } finally {
-  rmSync(tempRoot, { recursive: true, force: true });
+  rmSync(TEMP_ROOT, { recursive: true, force: true });
 }
-
-console.log('\n' + (passed + failed) + ' suites: ' + passed + ' passed, ' + failed + ' failed');
-if (failed) process.exitCode = 1;

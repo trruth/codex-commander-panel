@@ -1,7 +1,7 @@
 {
   "name": "codex-panel",
   "displayName": "Codex Commander Panel",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "description": "Sidebar & side-pane multi-worker OpenAI Codex CLI console for Gemini-led orchestration, model switching, and frontend handoff.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

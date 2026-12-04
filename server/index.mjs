@@ -3,7 +3,9 @@ import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import {
+  authorizeWorkerArtifact,
   claimAutoHandoff,
+  cleanupWorkerWorktree,
   clearFinishedWorkers,
   copyArtifactToWorkspace,
   deleteWorker,
@@ -12,6 +14,7 @@ import {
   getImagePreviewDataUri,
   getUsageSummary,
   getWorker,
+  getWorktreeStatus,
   listWorkers,
   normalizeSpeed,
   readWorkerLogTail,
@@ -73,75 +76,96 @@ function buildFullState(activeWorkerId = null, hintCwd = '') {
   };
 }
 
-function compactStateForCallToolResult(state) {
-  const MAX_BYTES = 650 * 1024;
-  if (Buffer.byteLength(JSON.stringify(state), 'utf8') <= MAX_BYTES) {
-    return state;
-  }
-  const activeId = state.activeWorkerId;
-  const trimMessageText = (text, maxChars) =>
-    typeof text === 'string' && text.length > maxChars
-      ? `${text.slice(0, maxChars)}\n\n…(已截断，完整内容由面板按需加载)`
-      : text;
+function toWorkerSummary(w, flagKey = '_compacted') {
+  return {
+    id: w.id,
+    title: w.title,
+    mode: w.mode,
+    source: w.source,
+    cwd: w.cwd,
+    useWorktree: Boolean(w.useWorktree),
+    worktreePath: w.worktreePath || null,
+    worktreeBranch: w.worktreeBranch || null,
+    worktreeVerified: Boolean(w.worktreeVerified),
+    worktreeManaged: Boolean(w.worktreeManaged),
+    worktreeCleanedAt: w.worktreeCleanedAt || null,
+    batchId: w.batchId || null,
+    model: w.model,
+    effort: w.effort,
+    speed: w.speed,
+    status: w.status,
+    deliveryStatus: w.deliveryStatus || w.status,
+    threadId: w.threadId,
+    turnId: w.turnId || null,
+    turnStartedAt: w.turnStartedAt || null,
+    updatedAt: w.updatedAt,
+    usage: w.usage || null,
+    totalUsage: w.totalUsage || null,
+    error: w.error || null,
+    messages: [],
+    events: [],
+    changedFiles: [],
+    artifacts: [],
+    lastMessage: '',
+    [flagKey]: true,
+  };
+}
 
-  // 第一阶段：压缩非当前选中会话
-  let compacted = {
+/**
+ * open_codex_panel 面向模型可见，仅返回轻量启动摘要（不含跨项目完整提示词/回复/产物路径），
+ * 面板挂载后会自动通过 app-only 的 app_get_state 拉取完整详情；同时确保 activeWorkerId 始终保留。
+ */
+function compactStateForCallToolResult(state) {
+  const activeId = state.activeWorkerId;
+  const maxWorkers = 20;
+  let selectedWorkers = state.workers.slice(0, maxWorkers);
+  if (activeId && !selectedWorkers.some((w) => w.id === activeId)) {
+    const active = state.workers.find((w) => w.id === activeId);
+    if (active) {
+      selectedWorkers = [active, ...selectedWorkers.slice(0, maxWorkers - 1)];
+    }
+  }
+  return {
     ...state,
-    workers: state.workers.map((w) =>
+    workers: selectedWorkers.map((w) => toWorkerSummary(w, '_compacted')),
+  };
+}
+
+/**
+ * 面板轮询与写操作回包优化：仅对当前选中会话（activeWorkerId）返回全量消息/事件/产物，
+ * 其余非活动会话仅返回轻量摘要，并兜底控制总字节数低于 750 KiB。
+ */
+function compactStateForPolling(state) {
+  const activeId = state.activeWorkerId;
+  let result = {
+    ...state,
+    workers: state.workers.map((w) => (w.id === activeId ? w : toWorkerSummary(w, '_summaryOnly'))),
+  };
+  const MAX_BYTES = 750 * 1024;
+  if (Buffer.byteLength(JSON.stringify(result), 'utf8') <= MAX_BYTES) {
+    return result;
+  }
+  const trimText = (text, maxChars) =>
+    typeof text === 'string' && text.length > maxChars
+      ? `${text.slice(0, maxChars)}\n\n…(已截断以控制回包体积)`
+      : text;
+  result = {
+    ...result,
+    workers: result.workers.map((w) =>
       w.id === activeId
-        ? w
-        : {
+        ? {
             ...w,
-            messages: (w.messages || []).slice(-2).map((m) => ({ ...m, text: trimMessageText(m.text, 2000) })),
-            events: (w.events || []).slice(-5),
-            lastMessage: trimMessageText(w.lastMessage, 1000),
-            _compacted: true,
+            messages: (w.messages || []).slice(-12).map((m) => ({
+              ...m,
+              text: trimText(m.text, 12000),
+            })),
+            events: (w.events || []).slice(-25),
+            lastMessage: trimText(w.lastMessage, 6000),
           }
+        : w
     ),
   };
-  if (Buffer.byteLength(JSON.stringify(compacted), 'utf8') <= MAX_BYTES) {
-    return compacted;
-  }
-
-  // 第二阶段：若仍超限（例如当前会话消息极大），连同当前会话一并裁剪以保证不超过宿主 1 MiB 上限
-  compacted = {
-    ...compacted,
-    workers: compacted.workers.map((w) => ({
-      ...w,
-      messages: (w.messages || []).slice(w.id === activeId ? -6 : -1).map((m) => ({
-        ...m,
-        text: trimMessageText(m.text, w.id === activeId ? 8000 : 800),
-      })),
-      events: (w.events || []).slice(-8),
-      lastMessage: trimMessageText(w.lastMessage, 2000),
-      _compacted: true,
-    })),
-  };
-  if (Buffer.byteLength(JSON.stringify(compacted), 'utf8') <= MAX_BYTES) {
-    return compacted;
-  }
-
-  // 兜底：仅保留轻量摘要元数据，面板连接后自动调用 app_get_state 拉取全量
-  return {
-    ...compacted,
-    workers: compacted.workers.slice(0, 10).map((w) => ({
-      id: w.id,
-      title: w.title,
-      mode: w.mode,
-      source: w.source,
-      cwd: w.cwd,
-      model: w.model,
-      effort: w.effort,
-      speed: w.speed,
-      status: w.status,
-      threadId: w.threadId,
-      updatedAt: w.updatedAt,
-      messages: [],
-      events: [],
-      changedFiles: [],
-      _compacted: true,
-    })),
-  };
+  return result;
 }
 
 const TOOLS = [
@@ -322,6 +346,20 @@ const TOOLS = [
     _meta: { ui: { visibility: ['app'] } },
   },
   {
+    name: 'app_authorize_file',
+    title: 'Authorize Artifact Path for Native Open',
+    description: 'App-only tool: validate that a file path belongs to an authorized worker root before opening natively.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string' },
+        workerId: { type: 'string' },
+      },
+      required: ['path'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
     name: 'app_save_prefs',
     title: 'Save Sidebar Preferences',
     description: 'App-only tool: persist user-selected default model, effort, speed, cwd, and auto-handoff mode from the sidebar.',
@@ -381,7 +419,36 @@ const TOOLS = [
     },
     _meta: { ui: { visibility: ['app'] } },
   },
+  {
+    name: 'app_get_worktree_status',
+    title: 'Inspect Managed Worktree Status',
+    description: 'App-only tool: check dirty files and unmerged commits in a managed worker worktree.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workerId: { type: 'string' },
+      },
+      required: ['workerId'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
+  {
+    name: 'app_cleanup_worktree',
+    title: 'Cleanup Managed Worktree',
+    description: 'App-only tool: safely remove a plugin-managed worker worktree after review.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        workerId: { type: 'string' },
+        force: { type: 'boolean' },
+      },
+      required: ['workerId'],
+    },
+    _meta: { ui: { visibility: ['app'] } },
+  },
 ];
+
+const KNOWN_TOOL_NAMES = new Set(TOOLS.map((t) => t.name));
 
 function toolOk(text, structuredContent) {
   return {
@@ -447,7 +514,7 @@ function handleToolCall(name, rawArgs = {}) {
       if (includeLogFor) {
         state.logTail = readWorkerLogTail(includeLogFor, 100);
       }
-      return toolOk('ok', state);
+      return toolOk('ok', compactStateForPolling(state));
     }
 
     if (name === 'app_start_worker') {
@@ -536,7 +603,11 @@ function handleToolCall(name, rawArgs = {}) {
 
     if (name === 'app_clear_finished') {
       const res = clearFinishedWorkers();
-      return toolOk(`Cleared ${res.removed}`, { state: buildFullState(null) });
+      return toolOk(`Cleared ${res.removed}`, {
+        removed: res.removed,
+        skippedProtected: res.skippedProtected || 0,
+        state: compactStateForPolling(buildFullState(null)),
+      });
     }
 
     if (name === 'app_get_diff') {
@@ -566,6 +637,16 @@ function handleToolCall(name, rawArgs = {}) {
         ...saved,
         state: buildFullState(worker?.id || null),
       });
+    }
+
+    if (name === 'app_authorize_file') {
+      const targetPath = String(args.path || '');
+      if (!targetPath) return toolErr('缺少文件路径');
+      const auth = authorizeWorkerArtifact(
+        targetPath,
+        args.workerId ? String(args.workerId) : null
+      );
+      return toolOk('ok', { path: auth.path, workerId: auth.worker.id });
     }
 
     if (name === 'app_save_prefs') {
@@ -624,6 +705,27 @@ function handleToolCall(name, rawArgs = {}) {
         panelId: expectOptionalString(args, 'panelId') || '',
       });
       return toolOk('ok', result);
+    }
+
+    if (name === 'app_get_worktree_status') {
+      const worker = getWorker(String(args.workerId || ''));
+      if (!worker) return toolErr('Worker 不存在');
+      const status = getWorktreeStatus(worker);
+      return toolOk('ok', { workerId: worker.id, worktreeStatus: status });
+    }
+
+    if (name === 'app_cleanup_worktree') {
+      const workerId = expectOptionalString(args, 'workerId');
+      if (!workerId) return toolErr('缺少 workerId');
+      const force = expectOptionalBoolean(args, 'force', false);
+      const result = cleanupWorkerWorktree(workerId, { force });
+      if (!result.cleaned && !result.needsForce) {
+        return toolErr(result.error || '回收 worktree 失败');
+      }
+      return toolOk(result.cleaned ? 'Worktree cleaned' : result.error || '需要确认强制回收', {
+        ...result,
+        state: compactStateForPolling(buildFullState(workerId)),
+      });
     }
 
     return toolErr(`Unknown tool: ${name}`);
@@ -698,6 +800,13 @@ function handleMessage(msg) {
         jsonrpc: '2.0',
         id,
         error: { code: -32602, message: 'Invalid params: missing tool name' },
+      };
+    }
+    if (!KNOWN_TOOL_NAMES.has(params.name)) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: `Unknown tool: ${params.name}` },
       };
     }
     if (params.arguments !== undefined && !isPlainObject(params.arguments)) {

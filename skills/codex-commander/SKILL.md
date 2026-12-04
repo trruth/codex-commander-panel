@@ -59,8 +59,9 @@ node ~/.gemini/config/plugins/codex-panel/skills/codex-commander/scripts/dispatc
 ```
 
 常用参数：
-* `--worktree`：开启独立 Git worktree 隔离（**多开并行时强烈建议开启**，避免不同 Worker 互相踩文件）。
-* `--structured`：自动附带 `--output-schema`（`scripts/report-schema.json`），强制 Codex 结束时返回标准 JSON 交卷报告（`status` / `modifiedFiles` / `commandsRun` / `checksPassed` / `blockers`），大幅降低验收歧义。
+* `--worktree`：开启独立 Git worktree 隔离（**多开并行时强烈建议开启**，由插件显式创建受管 worktree，避免不同 Worker 互相踩文件）。
+* `--batch <BATCH_ID>`：为同批次并行派发的多个 Worker 绑定统一批次标识，便于面板和自动通知精确判断同批次是否全部完成。
+* `--structured`：自动附带 `--output-schema`（[report-schema.json](./scripts/report-schema.json)），强制 Codex 结束时返回标准 JSON 交卷报告（`status` / `modifiedFiles` / `commandsRun` / `checksPassed` / `blockers`），大幅降低验收歧义。
 * `--review --uncommitted`（或 `--review --base main`）：以只读对抗式审查模式启动 `codex exec review`，专门用来交叉审校已完成代码中的竞态、边界缺陷或安全隐患。
 * `--resume <THREAD_ID>` 或 `--worker <WORKER_ID>`：在已有会话上继续追问或修错。
 * `--sandbox workspace-write|read-only`：默认 `workspace-write`（自动对应 `--approve-for-me` 沙盒授权，不可与 `-s` 同时传递）。

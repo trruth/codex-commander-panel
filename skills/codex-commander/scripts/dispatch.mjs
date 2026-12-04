@@ -22,6 +22,7 @@ const { values } = parseArgs({
     image: { type: 'string', short: 'i', multiple: true },
     structured: { type: 'boolean', default: false },
     schema: { type: 'string' },
+    batch: { type: 'string' },
     review: { type: 'boolean', default: false },
     uncommitted: { type: 'boolean', default: false },
     base: { type: 'string' },
@@ -87,6 +88,7 @@ const { worker, done } = runCodexTurn({
   images: values.image || [],
   resumeThreadId: values.resume,
   outputSchemaPath,
+  batchId: values.batch || '',
 });
 
 console.error(
@@ -96,9 +98,11 @@ const finalWorker = await done;
 
 const summary = {
   workerId: finalWorker.id,
+  batchId: finalWorker.batchId || null,
   mode: finalWorker.mode,
   threadId: finalWorker.threadId,
   status: finalWorker.status,
+  deliveryStatus: finalWorker.deliveryStatus || finalWorker.status,
   exitCode: finalWorker.exitCode,
   model: finalWorker.model,
   effort: finalWorker.effort,

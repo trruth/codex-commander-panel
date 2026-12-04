@@ -47,6 +47,8 @@ export const JOBS_DIR = join(DATA_DIR, 'jobs');
 export const THUMBS_DIR = join(DATA_DIR, 'thumbs');
 export const HANDOFFS_DIR = join(DATA_DIR, 'handoffs');
 export const PANELS_DIR = join(DATA_DIR, 'panels');
+export const LOCKS_DIR = join(DATA_DIR, 'locks');
+export const WORKTREES_DIR = join(DATA_DIR, 'worktrees');
 export const PREFS_FILE = join(DATA_DIR, 'prefs.json');
 export const USAGE_STATS_FILE = join(DATA_DIR, 'usage-stats.json');
 export const DEFAULT_RETENTION_MAX_FINISHED = 20;
@@ -72,8 +74,8 @@ export const DEFAULT_MAX_LOG_BACKUPS = 2;
 
 export function normalizeSpeed(value) {
   const v = String(value || '').trim().toLowerCase();
-  if (v === 'fast') return 'priority';
-  return ALLOWED_SPEEDS.has(v) ? v : 'standard';
+  if (v === 'fast' || v === 'priority' || v === '1.5x') return 'priority';
+  return 'standard';
 }
 
 function tightenMode(targetPath, mode) {
@@ -89,7 +91,16 @@ function tightenMode(targetPath, mode) {
 }
 
 function ensureDirs() {
-  for (const dir of [DATA_DIR, WORKERS_DIR, JOBS_DIR, THUMBS_DIR, HANDOFFS_DIR, PANELS_DIR]) {
+  for (const dir of [
+    DATA_DIR,
+    WORKERS_DIR,
+    JOBS_DIR,
+    THUMBS_DIR,
+    HANDOFFS_DIR,
+    PANELS_DIR,
+    LOCKS_DIR,
+    WORKTREES_DIR,
+  ]) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     tightenMode(dir, 0o700);
   }
@@ -180,6 +191,20 @@ function codexCommand(args) {
   return { bin, args };
 }
 
+const SLEEP_SAB = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSync(ms) {
+  const wait = Math.max(1, Math.floor(Number(ms) || 1));
+  try {
+    Atomics.wait(SLEEP_SAB, 0, 0, wait);
+  } catch {
+    const end = Date.now() + wait;
+    while (Date.now() < end) {
+      // fallback busy wait only if Atomics.wait is disallowed
+    }
+  }
+}
+
 export function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 1) return false;
   try {
@@ -187,6 +212,108 @@ export function isPidAlive(pid) {
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * 校验 PID 是否确实属于 codex-panel 管理的进程（worker-daemon 或 codex CLI），
+ * 防止操作系统 PID 复用后误杀无关进程。
+ */
+function isManagedCodexPid(pid) {
+  if (!isPidAlive(pid)) return false;
+  if (IS_WIN) return true;
+  try {
+    const res = spawnSync('ps', ['-o', 'command=', '-p', String(pid)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 2000,
+    });
+    if (res.status !== 0) return false;
+    const cmd = String(res.stdout || '').trim().toLowerCase();
+    if (!cmd) return false;
+    const configuredBin = basename(process.env.CODEX_BIN || 'codex').toLowerCase();
+    return (
+      cmd.includes('worker-daemon.mjs') ||
+      cmd.includes('codex') ||
+      (configuredBin && cmd.includes(configuredBin))
+    );
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * 跨进程文件互斥锁（基于 O_CREAT | O_EXCL），用于收口同一 Worker 与 Token 账本的并发读写。
+ */
+export function withFileLock(lockName, fn, { timeoutMs = 4000, staleMs = 15000 } = {}) {
+  ensureDirs();
+  const safeName = createHash('sha256').update(String(lockName || 'default')).digest('hex').slice(0, 32);
+  const lockPath = join(LOCKS_DIR, `${safeName}.lock`);
+  const deadline = Date.now() + timeoutMs;
+  let acquired = false;
+
+  while (!acquired) {
+    let fd = null;
+    try {
+      fd = openSync(lockPath, 'wx', 0o600);
+      writeFileSync(
+        fd,
+        JSON.stringify({ pid: process.pid, lockName, acquiredAt: Date.now() }),
+        { encoding: 'utf8' }
+      );
+      closeSync(fd);
+      fd = null;
+      acquired = true;
+    } catch (err) {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore
+        }
+      }
+      if (err?.code !== 'EEXIST') {
+        throw err;
+      }
+      // 检测并清理僵死锁（持有进程已退出或锁文件超时）
+      try {
+        const st = statSync(lockPath);
+        let ownerDead = false;
+        try {
+          const meta = JSON.parse(readFileSync(lockPath, 'utf8'));
+          if (meta?.pid && !isPidAlive(Number(meta.pid))) {
+            ownerDead = true;
+          }
+        } catch {
+          // ignore unreadable lock metadata
+        }
+        if (ownerDead || Date.now() - st.mtimeMs > staleMs) {
+          try {
+            unlinkSync(lockPath);
+            continue;
+          } catch {
+            // another process beat us to it
+          }
+        }
+      } catch {
+        // lock disappeared, retry immediately
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`获取文件锁超时 (${lockName})，请稍后重试`);
+      }
+      sleepSync(25);
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
   }
 }
 
@@ -296,25 +423,27 @@ export function recordUsageStats(model, usage, now = new Date()) {
   if (!usage || (!usage.input_tokens && !usage.output_tokens && !usage.reasoning_output_tokens)) {
     return null;
   }
-  const stats = loadUsageStats();
-  const dayKey = localDateKey(now);
-  const modelKey = String(model || 'unknown').trim() || 'unknown';
+  return withFileLock('usage-stats', () => {
+    const stats = loadUsageStats();
+    const dayKey = localDateKey(now);
+    const modelKey = String(model || 'unknown').trim() || 'unknown';
 
-  addUsageIntoBucket(stats.total, usage, 1);
-  if (!stats.byDay[dayKey]) stats.byDay[dayKey] = emptyUsageBucket();
-  addUsageIntoBucket(stats.byDay[dayKey], usage, 1);
-  if (!stats.byModel[modelKey]) stats.byModel[modelKey] = emptyUsageBucket();
-  addUsageIntoBucket(stats.byModel[modelKey], usage, 1);
+    addUsageIntoBucket(stats.total, usage, 1);
+    if (!stats.byDay[dayKey]) stats.byDay[dayKey] = emptyUsageBucket();
+    addUsageIntoBucket(stats.byDay[dayKey], usage, 1);
+    if (!stats.byModel[modelKey]) stats.byModel[modelKey] = emptyUsageBucket();
+    addUsageIntoBucket(stats.byModel[modelKey], usage, 1);
 
-  // 仅保留最近 90 天按日明细，避免账本无限膨胀
-  const dayKeys = Object.keys(stats.byDay).sort();
-  if (dayKeys.length > 90) {
-    for (const oldKey of dayKeys.slice(0, dayKeys.length - 90)) {
-      delete stats.byDay[oldKey];
+    // 仅保留最近 90 天按日明细，避免账本无限膨胀
+    const dayKeys = Object.keys(stats.byDay).sort();
+    if (dayKeys.length > 90) {
+      for (const oldKey of dayKeys.slice(0, dayKeys.length - 90)) {
+        delete stats.byDay[oldKey];
+      }
     }
-  }
-  stats.updatedAt = now.toISOString();
-  return saveUsageStatsRaw(stats);
+    stats.updatedAt = now.toISOString();
+    return saveUsageStatsRaw(stats);
+  });
 }
 
 export function getUsageSummary(now = new Date()) {
@@ -323,12 +452,21 @@ export function getUsageSummary(now = new Date()) {
   const today = { ...emptyUsageBucket(), ...(stats.byDay[todayKey] || {}) };
 
   const last7Days = emptyUsageBucket();
-  for (let i = 0; i < 7; i += 1) {
+  const daily7 = [];
+  for (let i = 6; i >= 0; i -= 1) {
     const d = new Date(now.getTime() - i * 86400_000);
     const k = localDateKey(d);
+    const b = { ...emptyUsageBucket(), ...(stats.byDay[k] || {}) };
     if (stats.byDay[k]) {
       addUsageIntoBucket(last7Days, stats.byDay[k], Number(stats.byDay[k].turns || 0));
     }
+    daily7.push({
+      date: k,
+      label: i === 0 ? '今日' : k.slice(5),
+      isToday: i === 0,
+      ...b,
+      total: Number(b.input_tokens || 0) + Number(b.output_tokens || 0),
+    });
   }
 
   const byModel = Object.entries(stats.byModel || {})
@@ -346,6 +484,7 @@ export function getUsageSummary(now = new Date()) {
     todayKey,
     today,
     last7Days,
+    daily7,
     total: { ...emptyUsageBucket(), ...(stats.total || {}) },
     byModel,
     updatedAt: stats.updatedAt || null,
@@ -353,14 +492,16 @@ export function getUsageSummary(now = new Date()) {
 }
 
 export function resetUsageStats() {
-  const empty = {
-    total: emptyUsageBucket(),
-    byDay: {},
-    byModel: {},
-    updatedAt: new Date().toISOString(),
-  };
-  saveUsageStatsRaw(empty);
-  return getUsageSummary();
+  return withFileLock('usage-stats', () => {
+    const empty = {
+      total: emptyUsageBucket(),
+      byDay: {},
+      byModel: {},
+      updatedAt: new Date().toISOString(),
+    };
+    saveUsageStatsRaw(empty);
+    return getUsageSummary();
+  });
 }
 
 function sanitizeWorkerId(id) {
@@ -554,10 +695,202 @@ function listClaimedWorktreePaths(excludeWorkerId = null) {
 }
 
 /**
- * 尝试通过 threadId 对应的 Codex rollout 日志或 worktree 快照定位新生成的 worktree 路径。
- * 若 threadId 对应的 rollout 目录已确认，可纠正此前基于快照差集猜测的错绑路径。
+ * 由插件显式为新建 Worker 创建并登记独立 Git Worktree，确保多 Worker 并发时归属 100% 确定且可验证。
  */
-export function detectWorkerWorktree(worker, beforePaths = []) {
+export function createManagedWorktree(repoDir, workerId) {
+  ensureDirs();
+  const safeId = sanitizeWorkerId(workerId);
+  const safeGitPrefix = ['-C', repoDir, '--no-optional-locks'];
+  let headCommit = '';
+  try {
+    headCommit = execFileSync('git', [...safeGitPrefix, 'rev-parse', '--verify', 'HEAD'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 3000,
+    }).trim();
+  } catch {
+    throw new Error(`当前 Git 仓库尚无任何提交（HEAD 不存在），无法创建隔离 worktree: ${repoDir}`);
+  }
+
+  const branch = `codex/${safeId}`;
+  const wtPath = join(WORKTREES_DIR, safeId);
+  if (existsSync(wtPath)) {
+    throw new Error(`目标 worktree 目录已存在: ${wtPath}`);
+  }
+  try {
+    execFileSync('git', [...safeGitPrefix, 'worktree', 'add', '-b', branch, wtPath, headCommit], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe'],
+      timeout: 15000,
+    });
+  } catch (err) {
+    const stderr = err?.stderr?.toString?.() || err?.message || String(err);
+    throw new Error(`创建隔离 worktree 失败: ${stderr.trim()}`);
+  }
+
+  let canonicalPath = wtPath;
+  try {
+    canonicalPath = realpathSync(wtPath);
+  } catch {
+    // ignore
+  }
+  return {
+    path: canonicalPath,
+    branch,
+    baseCommit: headCommit,
+    verified: true,
+    managed: true,
+  };
+}
+
+export function computeDeliveryStatus(worker) {
+  if (!worker) return 'unknown';
+  if (worker.status === 'running') return 'running';
+  if (worker.status === 'stopped') return 'stopped';
+  if (worker.status === 'error') return 'error';
+  if (worker.status === 'done') {
+    const rep = worker.structuredReport;
+    if (rep && typeof rep === 'object') {
+      if (rep.status === 'blocked') return 'blocked';
+      if (rep.status === 'partial') return 'partial';
+      if (rep.checksPassed === false) return 'checks_failed';
+    }
+    return 'ok';
+  }
+  return String(worker.status || 'unknown');
+}
+
+/**
+ * 检查受管 worktree 的脏文件与未合并提交情况，用于回收前展示与自动清理保护。
+ */
+export function getWorktreeStatus(worker) {
+  if (!worker?.worktreePath) {
+    return { exists: false, managed: false, dirtyCount: 0, dirtyFiles: [], unmergedCommits: 0 };
+  }
+  const wtPath = worker.worktreePath;
+  let managed = Boolean(worker.worktreeManaged);
+  if (managed) {
+    try {
+      const canonicalRoot = existsSync(WORKTREES_DIR) ? realpathSync(WORKTREES_DIR) : resolve(WORKTREES_DIR);
+      const canonicalWt = existsSync(wtPath) ? realpathSync(wtPath) : resolve(wtPath);
+      managed = isPathInside(canonicalWt, canonicalRoot);
+    } catch {
+      managed = false;
+    }
+  }
+  if (!existsSync(wtPath)) {
+    return { exists: false, managed, path: wtPath, branch: worker.worktreeBranch || null, dirtyCount: 0, dirtyFiles: [], unmergedCommits: 0 };
+  }
+  const safeGitPrefix = ['-C', wtPath, '--no-optional-locks'];
+  let dirtyFiles = [];
+  let unmergedCommits = 0;
+  try {
+    const out = execFileSync('git', [...safeGitPrefix, 'status', '--short'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 3000,
+    });
+    dirtyFiles = out
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .filter(Boolean);
+  } catch {
+    // ignore
+  }
+  if (worker.baseCommit) {
+    try {
+      const countOut = execFileSync(
+        'git',
+        [...safeGitPrefix, 'rev-list', '--count', `${worker.baseCommit}..HEAD`],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }
+      ).trim();
+      unmergedCommits = Number.parseInt(countOut, 10) || 0;
+    } catch {
+      unmergedCommits = 0;
+    }
+  }
+  return {
+    exists: true,
+    managed,
+    path: wtPath,
+    branch: worker.worktreeBranch || null,
+    dirtyCount: dirtyFiles.length,
+    dirtyFiles: dirtyFiles.slice(0, 20),
+    unmergedCommits,
+  };
+}
+
+/**
+ * 安全回收插件受管 worktree：仅允许回收位于 WORKTREES_DIR 内的受管目录，
+ * 若存在未提交脏文件或未合并提交且未传 force=true，则拒绝删除并返回明细。
+ */
+export function cleanupWorkerWorktree(workerId, { force = false } = {}) {
+  const safeId = sanitizeWorkerId(workerId);
+  return withFileLock(`worker-${safeId}`, () => {
+    const worker = readWorkerRaw(safeId);
+    if (!worker) return { cleaned: false, error: `Worker 不存在: ${workerId}` };
+    if (worker.status === 'running' && (isManagedCodexPid(worker.pid) || isManagedCodexPid(worker.daemonPid))) {
+      return { cleaned: false, error: 'Worker 正在运行中，请先停止后再回收 worktree' };
+    }
+    const status = getWorktreeStatus(worker);
+    if (!status.managed) {
+      return { cleaned: false, error: '仅允许回收插件创建并受管的 worktree 目录' };
+    }
+    if (!status.exists) {
+      try {
+        execFileSync('git', ['-C', worker.cwd, '--no-optional-locks', 'worktree', 'prune'], {
+          stdio: 'ignore',
+          timeout: 5000,
+        });
+      } catch {
+        // ignore
+      }
+      worker.worktreeCleanedAt = new Date().toISOString();
+      worker.updatedAt = worker.worktreeCleanedAt;
+      saveWorker(worker);
+      return { cleaned: true, alreadyGone: true, path: status.path };
+    }
+    if (!force && (status.dirtyCount > 0 || status.unmergedCommits > 0)) {
+      return {
+        cleaned: false,
+        needsForce: true,
+        dirtyCount: status.dirtyCount,
+        dirtyFiles: status.dirtyFiles,
+        unmergedCommits: status.unmergedCommits,
+        error: `Worktree 仍有 ${status.dirtyCount} 个未提交改动、${status.unmergedCommits} 个未合并提交，请确认后再强制回收`,
+      };
+    }
+
+    const removeArgs = ['-C', worker.cwd, '--no-optional-locks', 'worktree', 'remove'];
+    if (force) removeArgs.push('--force');
+    removeArgs.push(status.path);
+    try {
+      execFileSync('git', removeArgs, {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: 15000,
+      });
+    } catch (err) {
+      const stderr = err?.stderr?.toString?.() || err?.message || String(err);
+      return { cleaned: false, error: `回收 worktree 失败: ${stderr.trim()}` };
+    }
+
+    worker.worktreeCleanedAt = new Date().toISOString();
+    worker.updatedAt = worker.worktreeCleanedAt;
+    appendEvent(worker, {
+      type: 'worktree',
+      text: `已安全回收隔离 worktree (${worker.worktreeBranch || basename(status.path)})`,
+    });
+    saveWorker(worker);
+    return { cleaned: true, removedPath: status.path, branch: worker.worktreeBranch || null };
+  });
+}
+
+/**
+ * 仅通过可验证信号（已验证的 worktree 路径或 threadId 对应的 Codex rollout session_meta.cwd）
+ * 定位 Worker 所属 worktree；严禁通过快照差集猜测未认领目录，避免并发错绑。
+ */
+export function detectWorkerWorktree(worker) {
   const allWorktrees = listGitWorktrees(worker.cwd);
   if (worker.threadId) {
     const rolloutCwd = findRolloutCwdForThread(worker.threadId);
@@ -568,21 +901,12 @@ export function detectWorkerWorktree(worker, beforePaths = []) {
       }
     }
   }
-  if (worker.worktreePath && existsSync(worker.worktreePath)) {
+  if (worker.worktreePath && worker.worktreeVerified === true && existsSync(worker.worktreePath)) {
     return {
       path: worker.worktreePath,
       branch: worker.worktreeBranch || null,
-      verified: Boolean(worker.worktreeVerified),
+      verified: true,
     };
-  }
-  const claimedByOthers = listClaimedWorktreePaths(worker.id);
-  const beforeSet = new Set(beforePaths.map((p) => resolve(p)));
-  const added = allWorktrees.filter((wt) => {
-    const p = resolve(wt.path);
-    return !beforeSet.has(p) && !claimedByOthers.has(p);
-  });
-  if (added.length === 1) {
-    return { path: added[0].path, branch: added[0].branch || null, verified: false };
   }
   return null;
 }
@@ -811,6 +1135,14 @@ function sha256File(filePath) {
  */
 export function copyArtifactToWorkspace(artifactPath, workspaceDir, workerId = null) {
   const { path: src, worker: authWorker } = authorizeWorkerArtifact(artifactPath, workerId);
+  if (authWorker?.useWorktree) {
+    if (!authWorker.worktreePath || authWorker.worktreeVerified === false) {
+      throw new Error('该 Worker 的隔离 worktree 归属未验证，拒绝将产物回退保存到主工作区');
+    }
+    if (!existsSync(authWorker.worktreePath)) {
+      throw new Error(`隔离 worktree 目录已不存在: ${authWorker.worktreePath}，拒绝回退保存到主工作区`);
+    }
+  }
   const chosenDir =
     authWorker?.worktreePath && existsSync(authWorker.worktreePath)
       ? authWorker.worktreePath
@@ -927,21 +1259,34 @@ function readWorkerRaw(id) {
   }
 }
 
-export function getWorker(id) {
-  const worker = readWorkerRaw(id);
+export function getWorker(id, { locked = false } = {}) {
+  const safeId = sanitizeWorkerId(id);
+  const worker = readWorkerRaw(safeId);
   if (!worker) return null;
   const hasRecordedPid = Boolean(worker.pid || worker.daemonPid);
-  const alive = isPidAlive(worker.pid) || isPidAlive(worker.daemonPid);
+  const alive = isManagedCodexPid(worker.pid) || isManagedCodexPid(worker.daemonPid);
   const startedMs = Date.parse(worker.turnStartedAt || worker.updatedAt || worker.createdAt || '') || 0;
   const pastStartupGrace = Date.now() - startedMs > 15000;
   if (worker.status === 'running' && !alive && (hasRecordedPid || pastStartupGrace)) {
-    worker.status = worker.error ? 'error' : 'stopped';
-    worker.pid = null;
-    worker.daemonPid = null;
-    worker.updatedAt = new Date().toISOString();
-    saveWorker(worker);
+    const reconcile = () => {
+      const latest = readWorkerRaw(safeId);
+      if (!latest || latest.status !== 'running') return latest || worker;
+      const latestAlive = isManagedCodexPid(latest.pid) || isManagedCodexPid(latest.daemonPid);
+      if (latestAlive) return latest;
+      latest.status = latest.error ? 'error' : 'stopped';
+      latest.pid = null;
+      latest.daemonPid = null;
+      latest.updatedAt = new Date().toISOString();
+      saveWorker(latest);
+      return latest;
+    };
+    const reconciled = locked ? reconcile() : withFileLock(`worker-${safeId}`, reconcile);
+    reconciled.artifacts = collectWorkerArtifacts(reconciled);
+    reconciled.deliveryStatus = computeDeliveryStatus(reconciled);
+    return reconciled;
   }
   worker.artifacts = collectWorkerArtifacts(worker);
+  worker.deliveryStatus = computeDeliveryStatus(worker);
   return worker;
 }
 
@@ -963,6 +1308,10 @@ export function pruneFinishedWorkers({
     const id = file.slice(0, -5);
     const w = getWorker(id);
     if (!w || w.status === 'running') continue;
+    // 保护仍持有未回收受管 worktree 的会话，避免未验收前被自动清理抹掉记录
+    if (w.worktreeManaged && w.worktreePath && !w.worktreeCleanedAt && existsSync(w.worktreePath)) {
+      continue;
+    }
     const ts = Date.parse(w.updatedAt || w.createdAt || '') || 0;
     finished.push({ id: w.id, ts });
   }
@@ -1005,103 +1354,148 @@ export function listWorkers() {
 }
 
 export function renameWorker(id, title) {
-  const worker = getWorker(id);
-  if (!worker) return { error: `Worker not found: ${id}` };
-  worker.title = String(title || '').trim() || worker.title;
-  worker.updatedAt = new Date().toISOString();
-  saveWorker(worker);
-  return getWorker(id);
+  const safeId = sanitizeWorkerId(id);
+  return withFileLock(`worker-${safeId}`, () => {
+    const worker = readWorkerRaw(safeId);
+    if (!worker) return { error: `Worker not found: ${id}` };
+    worker.title = String(title || '').trim() || worker.title;
+    worker.updatedAt = new Date().toISOString();
+    saveWorker(worker);
+    return getWorker(safeId, { locked: true });
+  });
 }
 
 function terminatePidCrossPlatform(pid, killGroup = false) {
-  if (!isPidAlive(pid)) return;
+  if (!isPidAlive(pid)) return true;
+  if (!isManagedCodexPid(pid)) {
+    // PID 已被系统复用为无关进程，绝不误杀
+    return true;
+  }
   if (IS_WIN) {
     const result = spawnSync(join(WINDOWS_SYSTEM_DIR, 'taskkill.exe'), ['/pid', String(pid), '/T', '/F'], {
       stdio: 'ignore',
       timeout: 4000,
       windowsHide: true,
     });
-    if (result.status === 0) return;
-  } else if (killGroup) {
-    try {
-      process.kill(-pid, 'SIGTERM');
-      return;
-    } catch {
-      // fall back to single pid
+    if (result.status === 0 || !isPidAlive(pid)) return true;
+  } else {
+    const sendSig = (sig) => {
+      if (killGroup) {
+        try {
+          process.kill(-pid, sig);
+          return;
+        } catch {
+          // fall back to single pid
+        }
+      }
+      try {
+        process.kill(pid, sig);
+      } catch {
+        // ignore
+      }
+    };
+    sendSig('SIGTERM');
+    for (let i = 0; i < 10; i += 1) {
+      if (!isPidAlive(pid)) return true;
+      sleepSync(50);
     }
+    if (isManagedCodexPid(pid)) {
+      sendSig('SIGKILL');
+      for (let i = 0; i < 6; i += 1) {
+        if (!isPidAlive(pid)) return true;
+        sleepSync(50);
+      }
+    }
+    return !isPidAlive(pid);
   }
   try {
     process.kill(pid, 'SIGTERM');
   } catch {
     // ignore
   }
+  return !isPidAlive(pid);
 }
 
 function terminateWorkerProcesses(worker) {
-  if (!worker) return;
-  if (worker.daemonPid) {
-    terminatePidCrossPlatform(worker.daemonPid, true);
-  }
-  if (worker.pid) {
-    terminatePidCrossPlatform(worker.pid, false);
-  }
+  if (!worker) return { daemonDead: true, childDead: true };
+  const daemonDead = worker.daemonPid ? terminatePidCrossPlatform(worker.daemonPid, true) : true;
+  const childDead = worker.pid ? terminatePidCrossPlatform(worker.pid, false) : true;
+  return { daemonDead, childDead };
 }
 
 export function deleteWorker(id) {
   const safeId = sanitizeWorkerId(id);
-  const worker = getWorker(safeId);
-  terminateWorkerProcesses(worker);
-  const targets = [workerJsonPath(safeId), workerLogPath(safeId)];
-  try {
-    const rotatedPrefix = `${safeId}.log.`;
-    for (const entry of readdirSync(WORKERS_DIR)) {
-      if (entry.startsWith(rotatedPrefix)) {
-        targets.push(join(WORKERS_DIR, entry));
+  return withFileLock(`worker-${safeId}`, () => {
+    const worker = readWorkerRaw(safeId);
+    terminateWorkerProcesses(worker);
+    const targets = [workerJsonPath(safeId), workerLogPath(safeId)];
+    try {
+      const rotatedPrefix = `${safeId}.log.`;
+      for (const entry of readdirSync(WORKERS_DIR)) {
+        if (entry.startsWith(rotatedPrefix)) {
+          targets.push(join(WORKERS_DIR, entry));
+        }
+      }
+    } catch {
+      // ignore
+    }
+    const failed = [];
+    for (const p of targets) {
+      if (existsSync(p)) {
+        try {
+          unlinkSync(p);
+        } catch (err) {
+          failed.push({ path: p, error: err?.message || String(err) });
+        }
       }
     }
-  } catch {
-    // ignore
-  }
-  for (const p of targets) {
-    if (existsSync(p)) {
-      try {
-        unlinkSync(p);
-      } catch {
-        // ignore
-      }
-    }
-  }
-  return { deleted: true, id: safeId };
+    return { deleted: failed.length === 0, id: safeId, failed };
+  });
 }
 
 export function clearFinishedWorkers() {
   const workers = listWorkers();
   let removed = 0;
+  let skippedProtected = 0;
   for (const w of workers) {
     if (w.status !== 'running') {
-      deleteWorker(w.id);
-      removed += 1;
+      if (w.worktreeManaged && w.worktreePath && !w.worktreeCleanedAt && existsSync(w.worktreePath)) {
+        const wtStatus = getWorktreeStatus(w);
+        if (wtStatus.dirtyCount > 0 || wtStatus.unmergedCommits > 0) {
+          skippedProtected += 1;
+          continue;
+        }
+      }
+      const res = deleteWorker(w.id);
+      if (res.deleted) removed += 1;
     }
   }
-  return { removed };
+  return { removed, skippedProtected };
 }
 
 export function stopWorker(id) {
-  const worker = getWorker(id);
-  if (!worker) return { error: `Worker not found: ${id}` };
-  worker.status = 'stopped';
-  worker.updatedAt = new Date().toISOString();
-  worker.events = [
-    ...(worker.events || []).slice(-39),
-    { type: 'system', text: '任务已被手动停止', ts: worker.updatedAt },
-  ];
-  saveWorker(worker);
+  const safeId = sanitizeWorkerId(id);
+  return withFileLock(`worker-${safeId}`, () => {
+    const worker = readWorkerRaw(safeId);
+    if (!worker) return { error: `Worker not found: ${id}` };
+    worker.status = 'stopped';
+    worker.updatedAt = new Date().toISOString();
+    worker.events = [
+      ...(worker.events || []).slice(-39),
+      { type: 'system', text: '任务已被手动停止', ts: worker.updatedAt },
+    ];
+    saveWorker(worker);
 
-  terminateWorkerProcesses(worker);
-  worker.pid = null;
-  worker.daemonPid = null;
-  saveWorker(worker);
-  return getWorker(id);
+    const { daemonDead, childDead } = terminateWorkerProcesses(worker);
+    if (childDead) worker.pid = null;
+    if (daemonDead) worker.daemonPid = null;
+    if (!childDead || !daemonDead) {
+      worker.error = '已发送停止信号，但进程尚未完全退出';
+    }
+    worker.updatedAt = new Date().toISOString();
+    saveWorker(worker);
+    return getWorker(safeId, { locked: true });
+  });
 }
 
 function readFileTailBytes(filePath, limitBytes) {
@@ -1113,16 +1507,17 @@ function readFileTailBytes(filePath, limitBytes) {
     if (st.size === 0) return { text: '', bytesRead: 0, ino: st.ino };
     const readBytes = Math.min(st.size, limitBytes);
     const offset = st.size - readBytes;
-    const buf = Buffer.allocUnsafe(readBytes);
-    readSync(fd, buf, 0, readBytes, offset);
-    let text = buf.toString('utf8');
+    const buf = Buffer.alloc(readBytes);
+    const actualBytes = readSync(fd, buf, 0, readBytes, offset);
+    if (actualBytes <= 0) return { text: '', bytesRead: 0, ino: st.ino };
+    let text = buf.subarray(0, actualBytes).toString('utf8');
     if (offset > 0) {
       const firstNewline = text.indexOf('\n');
       if (firstNewline >= 0) {
         text = text.slice(firstNewline + 1);
       }
     }
-    return { text, bytesRead: readBytes, ino: st.ino };
+    return { text, bytesRead: actualBytes, ino: st.ino };
   } catch {
     return { text: '', bytesRead: 0, ino: null };
   } finally {
@@ -1182,6 +1577,34 @@ export function isGitRepo(dir) {
 }
 
 export function getGitDiffSummary(dir, worker = null) {
+  if (worker?.useWorktree) {
+    if (!worker.worktreePath) {
+      return {
+        isGit: true,
+        cwd: dir,
+        isWorktree: true,
+        error: '该 Worker 的隔离 worktree 路径尚未确认，拒绝回退读取主工作区 diff',
+      };
+    }
+    if (worker.worktreeVerified === false) {
+      return {
+        isGit: true,
+        cwd: dir,
+        inspectPath: worker.worktreePath,
+        isWorktree: true,
+        error: '该 Worker 的 worktree 归属未经验证，拒绝读取 diff',
+      };
+    }
+    if (!existsSync(worker.worktreePath)) {
+      return {
+        isGit: true,
+        cwd: dir,
+        inspectPath: worker.worktreePath,
+        isWorktree: true,
+        error: `隔离 worktree 目录已不存在: ${worker.worktreePath}（拒绝回退读取主工作区）`,
+      };
+    }
+  }
   const inspectDir =
     worker?.worktreePath && existsSync(worker.worktreePath) ? worker.worktreePath : dir;
 
@@ -1759,214 +2182,281 @@ export function prepareCodexJob({
   baseBranch = '',
   commitSha = '',
   outputSchemaPath = '',
+  batchId = '',
 }) {
   ensureDirs();
-  const meta = getCodexMeta();
   const hasExplicitWorkerId = workerId !== undefined && workerId !== null && String(workerId).trim() !== '';
-  const existing = hasExplicitWorkerId ? getWorker(String(workerId).trim()) : null;
-  if (hasExplicitWorkerId && !existing) {
-    throw new Error(`Worker 不存在: ${workerId}`);
-  }
-  if (hasExplicitWorkerId && mode === 'review') {
-    throw new Error('Review 模式不可复用已有 Worker，请新建独立审查任务');
-  }
-  if (hasExplicitWorkerId && resumeThreadId && existing.threadId && resumeThreadId !== existing.threadId) {
-    throw new Error(`Worker ${existing.id} 已绑定会话 ${existing.threadId}，不可与不同的 --resume 线程混用`);
-  }
+  const explicitSafeId = hasExplicitWorkerId ? sanitizeWorkerId(String(workerId).trim()) : null;
 
-  if (
-    existing &&
-    existing.status === 'running' &&
-    (isPidAlive(existing.pid) || isPidAlive(existing.daemonPid))
-  ) {
-    throw new Error(`Worker ${existing.id} 正在执行中，请等待完成或先停止后再发送。`);
-  }
-
-  const id = existing?.id || `w-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
-  const rawCwd = cwd ? resolve(cwd) : '';
-  if (existing?.threadId && rawCwd && ![existing.cwd, existing.worktreePath].some(
-    (path) => path && normalizeDirForMatch(rawCwd) === normalizeDirForMatch(resolve(path))
-  )) {
-    throw new Error(`已建立会话的 Worker (${existing.id}) 不可切换工作目录，请新建 Worker 执行其他目录任务。`);
-  }
-
-  const effectiveCwd = existing?.cwd ? resolve(existing.cwd) : resolve(rawCwd || meta.defaultCwd || homedir());
-  if (existsSync(effectiveCwd)) {
-    if (!statSync(effectiveCwd).isDirectory()) {
-      throw new Error(`工作目录不是有效文件夹: ${effectiveCwd}`);
+  const runPrepare = () => {
+    const meta = getCodexMeta();
+    const existing = explicitSafeId ? getWorker(explicitSafeId, { locked: true }) : null;
+    if (hasExplicitWorkerId && !existing) {
+      throw new Error(`Worker 不存在: ${workerId}`);
     }
-  } else if (mode === 'review') {
-    throw new Error(`工作目录不存在，无法执行代码审查: ${effectiveCwd}`);
-  } else {
-    mkdirSync(effectiveCwd, { recursive: true });
-  }
-
-  const effectiveModel = model || existing?.model || meta.defaultModel;
-  const effectiveEffort = effort || existing?.effort || meta.defaultEffort;
-  const effectiveSpeed = normalizeSpeed(speed || existing?.speed || meta.defaultSpeed);
-  const effectiveSandbox = mode === 'review' ? 'read-only' : sandbox || existing?.sandbox || 'workspace-write';
-  if (!ALLOWED_SANDBOXES.has(effectiveSandbox)) {
-    throw new Error(`非法的沙盒模式: ${effectiveSandbox}`);
-  }
-  if (source === 'sidebar' && !SIDEBAR_ALLOWED_SANDBOXES.has(effectiveSandbox)) {
-    throw new Error(`侧边栏不允许以 ${effectiveSandbox} 沙盒模式启动或续聊，请新建受限会话`);
-  }
-  const isGit = isGitRepo(effectiveCwd);
-  if (mode === 'review' && !isGit) {
-    throw new Error(`当前目录不是 Git 仓库，无法执行代码审查: ${effectiveCwd}`);
-  }
-  if (existing?.threadId && useWorktree !== undefined && Boolean(useWorktree) !== Boolean(existing.useWorktree)) {
-    throw new Error(`已建立会话的 Worker (${existing.id}) 不可切换 worktree 模式，请新建 Worker。`);
-  }
-  const effectiveWorktree =
-    mode === 'review'
-      ? false
-      : existing
-      ? Boolean(existing.useWorktree)
-      : isGit && Boolean(useWorktree);
-  const threadId = mode === 'review' ? null : resumeThreadId || existing?.threadId || null;
-  const spawnCwd =
-    existing?.worktreePath && existsSync(existing.worktreePath) ? existing.worktreePath : effectiveCwd;
-  if (!statSync(spawnCwd).isDirectory()) {
-    throw new Error(`执行目录不是有效文件夹: ${spawnCwd}`);
-  }
-
-  // 构建参数先行校验 reviewTarget / sandbox / prompt 等合法性，避免落盘脏任务
-  const args = buildCodexArgs({
-    mode,
-    reviewTarget,
-    baseBranch,
-    commitSha,
-    prompt,
-    threadId,
-    cwd: effectiveCwd,
-    model: effectiveModel,
-    effort: effectiveEffort,
-    speed: effectiveSpeed,
-    sandbox: effectiveSandbox,
-    useWorktree: !threadId && effectiveWorktree,
-    images,
-    skipGitCheck: !isGit,
-    outputSchemaPath: mode === 'review' ? '' : outputSchemaPath,
-  });
-
-  // 新建侧栏会话记住模型和目录。响应速度仅通过显式设置保存。
-  if (source === 'sidebar' && mode !== 'review' && !existing) {
-    savePrefs({
-      defaultModel: effectiveModel,
-      defaultEffort: effectiveEffort,
-      defaultCwd: effectiveCwd,
-    });
-  }
-
-  const beforeWorktrees = effectiveWorktree ? listGitWorktrees(effectiveCwd).map((w) => w.path) : [];
-  const now = new Date().toISOString();
-  const turnId = randomUUID().slice(0, 8);
-  let baseCommit = existing?.baseCommit || null;
-  if (!baseCommit && isGit) {
-    try {
-      baseCommit = execFileSync(
-        'git',
-        ['-C', spawnCwd, '--no-optional-locks', 'rev-parse', 'HEAD'],
-        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }
-      ).trim();
-    } catch {
-      baseCommit = null;
+    if (hasExplicitWorkerId && mode === 'review') {
+      throw new Error('Review 模式不可复用已有 Worker，请新建独立审查任务');
     }
-  }
+    if (hasExplicitWorkerId && resumeThreadId && existing.threadId && resumeThreadId !== existing.threadId) {
+      throw new Error(`Worker ${existing.id} 已绑定会话 ${existing.threadId}，不可与不同的 --resume 线程混用`);
+    }
 
-  const displayPrompt =
-    mode === 'review'
-      ? `[Code Review · ${reviewTarget}${baseBranch ? ` ${baseBranch}` : ''}${commitSha ? ` ${commitSha}` : ''}] ${
-          prompt || '审查代码改动中的潜在缺陷与竞态'
-        }`
-      : prompt;
+    if (existing && existing.status === 'running') {
+      const startedMs = Date.parse(existing.turnStartedAt || existing.updatedAt || existing.createdAt || '') || 0;
+      const inStartupGrace = !existing.pid && !existing.daemonPid && Date.now() - startedMs <= 15000;
+      if (isManagedCodexPid(existing.pid) || isManagedCodexPid(existing.daemonPid) || inStartupGrace) {
+        throw new Error(`Worker ${existing.id} 正在执行中，请等待完成或先停止后再发送。`);
+      }
+    }
 
-  const defaultTitle =
-    mode === 'review'
-      ? `Review (${shortTitleFromCwd(effectiveCwd)})`
-      : prompt.replace(/\s+/g, ' ').slice(0, 36) || `Worker ${id}`;
+    const id = existing?.id || `w-${Date.now().toString(36)}-${randomUUID().slice(0, 4)}`;
+    const rawCwd = cwd ? resolve(cwd) : '';
+    if (existing?.threadId && rawCwd && ![existing.cwd, existing.worktreePath].some(
+      (path) => path && normalizeDirForMatch(rawCwd) === normalizeDirForMatch(resolve(path))
+    )) {
+      throw new Error(`已建立会话的 Worker (${existing.id}) 不可切换工作目录，请新建 Worker 执行其他目录任务。`);
+    }
 
-  const worker = existing || {
-    id,
-    title: title || defaultTitle,
-    mode,
-    source,
-    cwd: effectiveCwd,
-    baseCommit,
-    worktreePath: null,
-    worktreeBranch: null,
-    model: effectiveModel,
-    effort: effectiveEffort,
-    sandbox: effectiveSandbox,
-    useWorktree: effectiveWorktree,
-    threadId: null,
-    status: 'running',
-    pid: null,
-    daemonPid: null,
-    messages: [],
-    events: [],
-    changedFiles: [],
-    artifacts: [],
-    structuredReport: null,
-    usage: null,
-    lastMessage: '',
-    error: null,
-    createdAt: now,
-    updatedAt: now,
-  };
+    const effectiveCwd = existing?.cwd ? resolve(existing.cwd) : resolve(rawCwd || meta.defaultCwd || homedir());
+    if (existsSync(effectiveCwd)) {
+      if (!statSync(effectiveCwd).isDirectory()) {
+        throw new Error(`工作目录不是有效文件夹: ${effectiveCwd}`);
+      }
+    } else if (mode === 'review') {
+      throw new Error(`工作目录不存在，无法执行代码审查: ${effectiveCwd}`);
+    } else {
+      mkdirSync(effectiveCwd, { recursive: true });
+    }
 
-  worker.title = title || worker.title;
-  worker.mode = mode;
-  worker.cwd = effectiveCwd;
-  worker.baseCommit = worker.baseCommit || baseCommit;
-  worker.model = effectiveModel;
-  worker.effort = effectiveEffort;
-  worker.speed = effectiveSpeed;
-  worker.sandbox = effectiveSandbox;
-  worker.useWorktree = effectiveWorktree;
-  worker.turnId = turnId;
-  worker.expectStructuredReport = Boolean(outputSchemaPath && mode !== 'review');
-  worker.structuredReport = null;
-  worker.lastMessage = '';
-  worker.exitCode = null;
-  worker.usage = null;
-  worker.status = 'running';
-  worker.turnStartedAt = now;
-  worker.error = null;
-  worker.updatedAt = now;
-  worker.messages = [
-    ...(worker.messages || []),
-    {
-      id: randomUUID().slice(0, 8),
-      turnId,
-      role: 'user',
-      text: displayPrompt,
-      source,
-      ts: now,
-    },
-  ];
-  appendEvent(worker, {
-    type: 'start',
-    text:
+    const effectiveModel = model || existing?.model || meta.defaultModel;
+    const effectiveEffort = effort || existing?.effort || meta.defaultEffort;
+    const effectiveSpeed = normalizeSpeed(speed || existing?.speed || meta.defaultSpeed);
+    const effectiveSandbox = mode === 'review' ? 'read-only' : sandbox || existing?.sandbox || 'workspace-write';
+    if (!ALLOWED_SANDBOXES.has(effectiveSandbox)) {
+      throw new Error(`非法的沙盒模式: ${effectiveSandbox}`);
+    }
+    if (source === 'sidebar' && !SIDEBAR_ALLOWED_SANDBOXES.has(effectiveSandbox)) {
+      throw new Error(`侧边栏不允许以 ${effectiveSandbox} 沙盒模式启动或续聊，请新建受限会话`);
+    }
+    const isGit = isGitRepo(effectiveCwd);
+    if (mode === 'review' && !isGit) {
+      throw new Error(`当前目录不是 Git 仓库，无法执行代码审查: ${effectiveCwd}`);
+    }
+    if (existing?.threadId && useWorktree !== undefined && Boolean(useWorktree) !== Boolean(existing.useWorktree)) {
+      throw new Error(`已建立会话的 Worker (${existing.id}) 不可切换 worktree 模式，请新建 Worker。`);
+    }
+    const effectiveWorktree =
       mode === 'review'
-        ? `启动代码审查 (${effectiveModel} / ${effectiveEffort})`
-        : threadId
-        ? `续聊执行 (${effectiveModel} / ${effectiveEffort})`
-        : `新建执行 (${effectiveModel} / ${effectiveEffort}${effectiveWorktree ? ' / worktree' : ''})`,
-  });
-  saveWorker(worker);
+        ? false
+        : existing
+        ? Boolean(existing.useWorktree)
+        : isGit && Boolean(useWorktree);
+    const threadId = mode === 'review' ? null : resumeThreadId || existing?.threadId || null;
 
-  return {
-    id,
-    turnId,
-    args,
-    cwd: effectiveCwd,
-    spawnCwd,
-    logFile: workerLogPath(id),
-    isWorktree: effectiveWorktree,
-    beforeWorktrees,
+    if (existing?.useWorktree) {
+      if (existing.worktreePath && existing.worktreeVerified === false) {
+        throw new Error(`Worker ${existing.id} 的隔离 worktree 归属未经验证，为防止操作错误目录已阻止续聊。`);
+      }
+      if (existing.worktreePath && !existsSync(existing.worktreePath)) {
+        throw new Error(`隔离 worktree 目录已不存在: ${existing.worktreePath}，为防止误操作主工作区，请新建 Worker。`);
+      }
+    }
+
+    // 先校验参数合法性，避免创建孤儿 worktree 或落盘脏任务
+    buildCodexArgs({
+      mode,
+      reviewTarget,
+      baseBranch,
+      commitSha,
+      prompt,
+      threadId,
+      cwd: effectiveCwd,
+      model: effectiveModel,
+      effort: effectiveEffort,
+      speed: effectiveSpeed,
+      sandbox: effectiveSandbox,
+      useWorktree: false,
+      images,
+      skipGitCheck: !isGit,
+      outputSchemaPath: mode === 'review' ? '' : outputSchemaPath,
+    });
+
+    let managedWorktree = null;
+    if (!existing && !threadId && effectiveWorktree) {
+      managedWorktree = createManagedWorktree(effectiveCwd, id);
+    }
+
+    const activeWorktreePath = managedWorktree?.path || existing?.worktreePath || null;
+    const activeWorktreeBranch = managedWorktree?.branch || existing?.worktreeBranch || null;
+    const activeWorktreeVerified = managedWorktree
+      ? true
+      : existing?.worktreePath
+      ? existing.worktreeVerified !== false
+      : false;
+    const spawnCwd =
+      activeWorktreePath && existsSync(activeWorktreePath) ? activeWorktreePath : effectiveCwd;
+    if (!statSync(spawnCwd).isDirectory()) {
+      throw new Error(`执行目录不是有效文件夹: ${spawnCwd}`);
+    }
+
+    // 在受管 worktree 内直接以 -C <worktreePath> 运行 Codex，无需再传 --worktree，彻底消除并发归属竞态
+    const args = buildCodexArgs({
+      mode,
+      reviewTarget,
+      baseBranch,
+      commitSha,
+      prompt,
+      threadId,
+      cwd: spawnCwd,
+      model: effectiveModel,
+      effort: effectiveEffort,
+      speed: effectiveSpeed,
+      sandbox: effectiveSandbox,
+      useWorktree: false,
+      images,
+      skipGitCheck: !isGit,
+      outputSchemaPath: mode === 'review' ? '' : outputSchemaPath,
+    });
+
+    // 新建侧栏会话记住模型和目录。响应速度仅通过显式设置保存。
+    if (source === 'sidebar' && mode !== 'review' && !existing) {
+      savePrefs({
+        defaultModel: effectiveModel,
+        defaultEffort: effectiveEffort,
+        defaultCwd: effectiveCwd,
+      });
+    }
+
+    const now = new Date().toISOString();
+    const turnId = randomUUID().slice(0, 8);
+    let baseCommit = managedWorktree?.baseCommit || existing?.baseCommit || null;
+    if (!baseCommit && isGit) {
+      try {
+        baseCommit = execFileSync(
+          'git',
+          ['-C', spawnCwd, '--no-optional-locks', 'rev-parse', 'HEAD'],
+          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 3000 }
+        ).trim();
+      } catch {
+        baseCommit = null;
+      }
+    }
+
+    const displayPrompt =
+      mode === 'review'
+        ? `[Code Review · ${reviewTarget}${baseBranch ? ` ${baseBranch}` : ''}${commitSha ? ` ${commitSha}` : ''}] ${
+            prompt || '审查代码改动中的潜在缺陷与竞态'
+          }`
+        : prompt;
+
+    const defaultTitle =
+      mode === 'review'
+        ? `Review (${shortTitleFromCwd(effectiveCwd)})`
+        : prompt.replace(/\s+/g, ' ').slice(0, 36) || `Worker ${id}`;
+
+    const worker = existing || {
+      id,
+      title: title || defaultTitle,
+      mode,
+      source,
+      cwd: effectiveCwd,
+      baseCommit,
+      worktreePath: activeWorktreePath,
+      worktreeBranch: activeWorktreeBranch,
+      worktreeVerified: activeWorktreeVerified,
+      worktreeManaged: Boolean(managedWorktree?.managed),
+      model: effectiveModel,
+      effort: effectiveEffort,
+      sandbox: effectiveSandbox,
+      useWorktree: effectiveWorktree,
+      threadId: null,
+      status: 'running',
+      pid: null,
+      daemonPid: null,
+      messages: [],
+      events: [],
+      changedFiles: [],
+      artifacts: [],
+      structuredReport: null,
+      usage: null,
+      lastMessage: '',
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    worker.title = title || worker.title;
+    worker.mode = mode;
+    worker.cwd = effectiveCwd;
+    worker.baseCommit = worker.baseCommit || baseCommit;
+    if (activeWorktreePath) {
+      worker.worktreePath = activeWorktreePath;
+      worker.worktreeBranch = activeWorktreeBranch;
+      worker.worktreeVerified = activeWorktreeVerified;
+      if (managedWorktree?.managed) {
+        worker.worktreeManaged = true;
+      }
+    }
+    worker.model = effectiveModel;
+    worker.effort = effectiveEffort;
+    worker.speed = effectiveSpeed;
+    worker.sandbox = effectiveSandbox;
+    worker.useWorktree = effectiveWorktree;
+    worker.batchId = String(batchId || '').trim() || worker.batchId || null;
+    worker.turnId = turnId;
+    worker.expectStructuredReport = Boolean(outputSchemaPath && mode !== 'review');
+    worker.structuredReport = null;
+    worker.lastMessage = '';
+    worker.exitCode = null;
+    worker.usage = null;
+    worker.status = 'running';
+    worker.turnStartedAt = now;
+    worker.error = null;
+    worker.updatedAt = now;
+    worker.messages = [
+      ...(worker.messages || []),
+      {
+        id: randomUUID().slice(0, 8),
+        turnId,
+        role: 'user',
+        text: displayPrompt,
+        source,
+        ts: now,
+      },
+    ];
+    appendEvent(worker, {
+      type: 'start',
+      text:
+        mode === 'review'
+          ? `启动代码审查 (${effectiveModel} / ${effectiveEffort})`
+          : threadId
+          ? `续聊执行 (${effectiveModel} / ${effectiveEffort})`
+          : `新建执行 (${effectiveModel} / ${effectiveEffort}${effectiveWorktree ? ' / worktree' : ''})`,
+    });
+    if (managedWorktree) {
+      appendEvent(worker, {
+        type: 'worktree',
+        text: `隔离 worktree: ${managedWorktree.branch}`,
+      });
+    }
+    saveWorker(worker);
+
+    return {
+      id,
+      turnId,
+      args,
+      cwd: effectiveCwd,
+      spawnCwd,
+      logFile: workerLogPath(id),
+      isWorktree: effectiveWorktree,
+      beforeWorktrees: [],
+    };
   };
+
+  if (explicitSafeId) {
+    return withFileLock(`worker-${explicitSafeId}`, runPrepare);
+  }
+  return runPrepare();
 }
 
 function shortTitleFromCwd(p) {
@@ -2005,16 +2495,37 @@ function syncAndValidateTurnOwnership(worker, expectedTurnId) {
 
 export function recordDaemonStartupError(id, turnId, message) {
   if (!id) return;
-  const worker = readWorkerRaw(id);
-  if (!worker) return;
-  if (turnId && worker.turnId && worker.turnId !== turnId) return;
-  worker.status = 'error';
-  worker.pid = null;
-  worker.daemonPid = null;
-  worker.error = message || '后台守护进程启动失败';
-  worker.updatedAt = new Date().toISOString();
-  appendEvent(worker, { type: 'error', text: worker.error });
-  saveWorker(worker);
+  const safeId = sanitizeWorkerId(id);
+  withFileLock(`worker-${safeId}`, () => {
+    const worker = readWorkerRaw(safeId);
+    if (!worker) return;
+    if (turnId && worker.turnId && worker.turnId !== turnId) return;
+    worker.status = 'error';
+    worker.pid = null;
+    worker.daemonPid = null;
+    worker.error = message || '后台守护进程启动失败';
+    worker.updatedAt = new Date().toISOString();
+    appendEvent(worker, { type: 'error', text: worker.error });
+    saveWorker(worker);
+  });
+}
+
+function commitWorkerStateLocked(worker, turnId, mutateFn = null) {
+  const safeId = sanitizeWorkerId(worker.id);
+  return withFileLock(`worker-${safeId}`, () => {
+    const ownership = syncAndValidateTurnOwnership(worker, turnId);
+    if (ownership.aborted) {
+      return ownership;
+    }
+    if (mutateFn) {
+      mutateFn(ownership);
+    }
+    if (!ownership.stoppedExternally || mutateFn) {
+      worker.updatedAt = new Date().toISOString();
+      saveWorker(worker);
+    }
+    return ownership;
+  });
 }
 
 /**
@@ -2059,11 +2570,14 @@ export function executeCodexJob(spec, { recordDaemonPid = false } = {}) {
     windowsHide: true,
   });
 
-  worker.pid = child.pid || null;
-  if (recordDaemonPid) {
-    worker.daemonPid = process.pid;
-  }
-  saveWorker(worker);
+  commitWorkerStateLocked(worker, turnId, ({ stoppedExternally }) => {
+    if (!stoppedExternally) {
+      worker.pid = child.pid || null;
+      if (recordDaemonPid) {
+        worker.daemonPid = process.pid;
+      }
+    }
+  });
 
   let stderrBuf = '';
   const rl = createInterface({ input: child.stdout });
@@ -2071,12 +2585,12 @@ export function executeCodexJob(spec, { recordDaemonPid = false } = {}) {
     safeWriteLog(`${line}\n`);
     if (handleJsonEvent(worker, line)) {
       if (isWorktree && (!worker.worktreePath || !worker.worktreeVerified)) {
-        const wt = detectWorkerWorktree(worker, beforeWorktrees);
-        if (wt && (wt.path !== worker.worktreePath || (wt.verified && !worker.worktreeVerified))) {
+        const wt = detectWorkerWorktree(worker);
+        if (wt && wt.verified && (wt.path !== worker.worktreePath || !worker.worktreeVerified)) {
           const prevPath = worker.worktreePath;
           worker.worktreePath = wt.path;
           worker.worktreeBranch = wt.branch;
-          worker.worktreeVerified = Boolean(wt.verified);
+          worker.worktreeVerified = true;
           if (!prevPath || prevPath !== wt.path) {
             appendEvent(worker, {
               type: 'worktree',
@@ -2085,12 +2599,7 @@ export function executeCodexJob(spec, { recordDaemonPid = false } = {}) {
           }
         }
       }
-      const { aborted, stoppedExternally } = syncAndValidateTurnOwnership(worker, turnId);
-      if (aborted || stoppedExternally) {
-        return;
-      }
-      worker.updatedAt = new Date().toISOString();
-      saveWorker(worker);
+      commitWorkerStateLocked(worker, turnId);
     }
   });
 
@@ -2102,67 +2611,55 @@ export function executeCodexJob(spec, { recordDaemonPid = false } = {}) {
 
   return new Promise((resolveDone) => {
     child.on('error', (err) => {
-      const { aborted, stoppedExternally } = syncAndValidateTurnOwnership(worker, turnId);
-      if (aborted) {
-        resolveDone(getWorker(id) || worker);
-        return;
-      }
-      if (!stoppedExternally) {
-        worker.status = 'error';
-        worker.error = err.message;
-        appendEvent(worker, { type: 'error', text: err.message });
-      }
-      worker.pid = null;
-      worker.daemonPid = null;
-      worker.updatedAt = new Date().toISOString();
-      saveWorker(worker);
+      commitWorkerStateLocked(worker, turnId, ({ stoppedExternally }) => {
+        if (!stoppedExternally) {
+          worker.status = 'error';
+          worker.error = err.message;
+          appendEvent(worker, { type: 'error', text: err.message });
+        }
+        worker.pid = null;
+        worker.daemonPid = null;
+      });
       resolveDone(getWorker(id) || worker);
     });
 
     child.on('close', (code, signal) => {
       rl.close();
-      const { aborted, stoppedExternally } = syncAndValidateTurnOwnership(worker, turnId);
-      if (aborted) {
-        resolveDone(getWorker(id) || worker);
-        return;
-      }
-      if (worker.status === 'stopped' || stoppedExternally) {
-        worker.status = 'stopped';
+      commitWorkerStateLocked(worker, turnId, ({ stoppedExternally }) => {
+        if (worker.status === 'stopped' || stoppedExternally) {
+          worker.status = 'stopped';
+          worker.pid = null;
+          worker.daemonPid = null;
+          worker.error = null;
+          return;
+        }
+
+        if (isWorktree && (!worker.worktreePath || !worker.worktreeVerified)) {
+          const wt = detectWorkerWorktree(worker);
+          if (wt && wt.verified) {
+            worker.worktreePath = wt.path;
+            worker.worktreeBranch = wt.branch;
+            worker.worktreeVerified = true;
+          }
+        }
+
         worker.pid = null;
         worker.daemonPid = null;
-        worker.error = null;
-        worker.updatedAt = new Date().toISOString();
-        saveWorker(worker);
-        resolveDone(getWorker(id) || worker);
-        return;
-      }
-
-      if (isWorktree && !worker.worktreePath) {
-        const wt = detectWorkerWorktree(worker, beforeWorktrees);
-        if (wt) {
-          worker.worktreePath = wt.path;
-          worker.worktreeBranch = wt.branch;
+        worker.exitCode = code;
+        if (code === 0) {
+          worker.status = 'done';
+        } else {
+          worker.status = 'error';
+          if (!worker.error) {
+            const cleanErr = stderrBuf
+              .split(/\r?\n/)
+              .filter((l) => l.trim() && !isBenignConfigWarning(l))
+              .slice(-6)
+              .join('\n');
+            worker.error = cleanErr || `Codex exited with code ${code ?? signal ?? 'unknown'}`;
+          }
         }
-      }
-
-      worker.pid = null;
-      worker.daemonPid = null;
-      worker.exitCode = code;
-      if (code === 0) {
-        worker.status = 'done';
-      } else {
-        worker.status = 'error';
-        if (!worker.error) {
-          const cleanErr = stderrBuf
-            .split(/\r?\n/)
-            .filter((l) => l.trim() && !isBenignConfigWarning(l))
-            .slice(-6)
-            .join('\n');
-          worker.error = cleanErr || `Codex exited with code ${code ?? signal ?? 'unknown'}`;
-        }
-      }
-      worker.updatedAt = new Date().toISOString();
-      saveWorker(worker);
+      });
       resolveDone(getWorker(id) || worker);
     });
   });
@@ -2189,11 +2686,15 @@ export function spawnDetachedCodexJob(options) {
   });
   daemon.unref();
 
-  const w = readWorkerRaw(spec.id);
-  if (w && daemon.pid && !w.daemonPid && !w.pid && w.turnId === spec.turnId) {
-    w.daemonPid = daemon.pid;
-    saveWorker(w);
-  }
+  const safeId = sanitizeWorkerId(spec.id);
+  const w = withFileLock(`worker-${safeId}`, () => {
+    const latest = readWorkerRaw(safeId);
+    if (latest && daemon.pid && !latest.daemonPid && !latest.pid && latest.turnId === spec.turnId) {
+      latest.daemonPid = daemon.pid;
+      saveWorker(latest);
+    }
+    return latest;
+  });
   return getWorker(spec.id) || w;
 }
 
@@ -2214,11 +2715,41 @@ function normalizeDirForMatch(p) {
   return IS_WIN ? trimmed.toLowerCase() : trimmed;
 }
 
-function isSameProjectPath(a, b) {
-  const pa = normalizeDirForMatch(a);
-  const pb = normalizeDirForMatch(b);
+function resolveCanonicalProjectRoot(p) {
+  const raw = String(p || '').trim();
+  if (!raw) return '';
+  let canonical = resolve(raw);
+  if (existsSync(canonical)) {
+    try {
+      canonical = realpathSync(canonical);
+    } catch {
+      // ignore
+    }
+    try {
+      const top = execFileSync(
+        'git',
+        ['-C', canonical, '--no-optional-locks', 'rev-parse', '--show-toplevel'],
+        { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 2000 }
+      ).trim();
+      if (top && existsSync(top)) {
+        try {
+          canonical = realpathSync(top);
+        } catch {
+          canonical = resolve(top);
+        }
+      }
+    } catch {
+      // not a git repo, keep canonical dir
+    }
+  }
+  return normalizeDirForMatch(canonical);
+}
+
+export function isSameProjectPath(a, b) {
+  const pa = resolveCanonicalProjectRoot(a);
+  const pb = resolveCanonicalProjectRoot(b);
   if (!pa || !pb) return false;
-  return pa === pb || pa.startsWith(`${pb}/`) || pb.startsWith(`${pa}/`);
+  return pa === pb;
 }
 
 function sanitizePanelId(panelId) {
